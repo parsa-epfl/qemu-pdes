@@ -9,6 +9,8 @@
 
 #ifdef CONFIG_LIBQFLEX
 #include "middleware/libqflex/libqflex-legacy-api.h"
+#else
+#include "sysemu/quantum.h"
 #endif
 
 extern PDESWWT *singleton_wwt_engine = NULL;
@@ -16,6 +18,30 @@ extern PDESWWT *singleton_wwt_engine = NULL;
 
 PDESWWT *get_singleton_wwt_engine(){
     return singleton_wwt_engine;
+}
+
+/* Drift tolerance between observed virtual time and expected quantum boundary.
+ * Sequential (icount/RR) mode: cpu_budget is capped by deadline-to-next-timer,
+ * so VT lands exactly on every timer — bound is 0.
+ * Parallel (MTTCG/quantum) mode: VT advances by quantum_size per barrier
+ * release, so the round timer can be observed at most one PWQ step past the
+ * boundary — bound is PWQ.
+ * Timing build (qemu/): Flexus tick drives VT, no PWQ — bound is 0. */
+static int64_t wwt_drift_bound_ns(void){
+#ifdef CONFIG_LIBQFLEX
+    return 0;
+#else
+    int64_t pwq = (int64_t)(icount_switch_period ? icount_switch_period : quantum_size);
+    return icount_enabled() ? 0 : pwq;
+#endif
+}
+
+/* |actual - expected| <= wwt_drift_bound_ns(). Two-sided — for the quantum
+ * boundary sync check where actual must equal expected within tolerance. */
+static bool wwt_within_drift(int64_t actual, int64_t expected){
+    int64_t drift = actual - expected;
+    int64_t bound = wwt_drift_bound_ns();
+    return drift >= -bound && drift <= bound;
 }
 
 int64_t get_current_virtual_for_sync_message(PDESEngine *engine) {
@@ -213,12 +239,21 @@ void wwt_recivied_callback(void *opaque, Message *msg){
 
         // Process at schedule or now + 1 which ever is later
         if (wwt_engine->should_sync) {
-            // If should sync, process exactly at timestamp and throw an error if its in the past
+            /* Message timestamp may be up to wwt_drift_bound_ns() in our past:
+             * peer's VT could have landed exactly on the boundary while ours
+             * overshot by one PWQ (parallel mode). Future timestamps are
+             * always fine. */
+            int64_t bound = wwt_drift_bound_ns();
+            if (translated_time + bound < current_virtual_time_translated) {
+                printf("WWT Engine received message with timestamp %lu ns while current virtual time is %lu (drift bound %ld)\n",
+                       translated_time, current_virtual_time_translated, bound);
+                assert(false && "Received message with timestamp more than drift bound in the past while should_sync is enabled");
+            }
+            /* Clamp to current time so the scheduled processing timer can't be
+             * mod'd to a past virtual time, which would fire immediately and
+             * defeat the in-order delivery the WWT protocol relies on. */
             if (translated_time < current_virtual_time_translated) {
-                // Should not happen
-                printf("WWT Engine received message with timestamp %lu ns while current virtual time is %lu\n", translated_time, current_virtual_time_translated);
-                // TODO IMPORTANT address this properly later
-                assert(false && "Received message with timestamp in the past while should_sync is enabled");
+                processing_time = current_virtual_time_translated;
             }
         }else{
             processing_time = (translated_time > current_virtual_time_translated + 1) ? translated_time : current_virtual_time_translated + 1;
@@ -395,19 +430,24 @@ void wwt_sync_check(){
         // TODO Add race condition lock so double checkpoint never happens (reason we double check needs_to_checkpoint)
         bool monitor_virtual_time_drift = wwt_engine->should_sync && (!wwt_engine->engine->skip_boundry_check_after_checkpoint);
         wwt_engine->engine->skip_boundry_check_after_checkpoint = false;
-        monitor_virtual_time_drift = false; // disabled for now TODO add it back in and also fix the problem with checkpointing in non parallel mode
         if (monitor_virtual_time_drift){
             if (wwt_engine->current_quantum_round > 4){
                 int64_t universal_time = get_universal_virtual_time(wwt_engine->engine);
-                // TODO check why this went to -2
                 int64_t expected_time = get_quantum_time_universal(wwt_engine->current_quantum_round);
-                // IMPORTANT TODO fix this
-                bool validity = universal_time == expected_time;
-                if (!validity) {
-                    printf("Current universal time %lu is not the same as expected quantum time %lu at round %lu, this should not happen\n", universal_time, expected_time, wwt_engine->current_quantum_round);
-                    printf("current real virtual time is %lu\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                int64_t drift = universal_time - expected_time;
+                int64_t bound = wwt_drift_bound_ns();
+                if (drift != 0) {
+                    printf("[DRIFT] round=%lu universal=%ld expected=%ld drift=%ld bound=%ld mode=%s\n",
+                           wwt_engine->current_quantum_round, universal_time, expected_time, drift, bound,
+                           icount_enabled() ? "sequential" : "parallel");
                 }
-                assert(validity && "Current universal time should be equal to the quantum time at the end of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
+                if (!wwt_within_drift(universal_time, expected_time)) {
+                    printf("Drift exceeds bound: universal=%ld expected=%ld round=%lu drift=%ld bound=%ld mode=%s\n",
+                           universal_time, expected_time, wwt_engine->current_quantum_round, drift, bound,
+                           icount_enabled() ? "sequential" : "parallel");
+                    printf("current real virtual time is %lu\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                    assert(false && "Virtual time drifted past allowed bound (0 in sequential, PWQ in parallel).");
+                }
             }
         }
 
@@ -478,13 +518,20 @@ void wwt_sync_check(){
 
 void quanta_sync(PDESWWT *wwt_engine){
     // Sends sync, pauses and waits for others sync, then resumes
-    // printf("WWT: Starting quantum sync at universal virtual time %lu ns.\n", get_universal_virtual_time(wwt_engine->engine));
     wwt_engine->finished_quantum = true;
     // printf("WWT: Sent sync for quantum %lu at virtual time %lu ns and universal time %lu ns.\n", wwt_engine->current_quantum_round, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), get_universal_virtual_time(wwt_engine->engine));
 
+    /* Flip pause FIRST so the main-thread warp path
+     * (icount_start_warp_timer in main_loop_wait) sees engine->paused=true
+     * and returns early — otherwise it can advance qemu_icount_bias by the
+     * deadline to the next virtual timer (e.g. a deferred message timer)
+     * while we're still inside pdes_engine_poll on this thread, producing
+     * drift on the order of one VIRTUAL deadline (~hundreds of µs).
+     * Pause is flag-only; processing inbound messages under pause is safe. */
     if(wwt_engine->should_sync){
         pdes_pause(wwt_engine->engine);
     }
+    pdes_engine_poll(wwt_engine->engine);
     // same using is_waiting_for_quanta as setup, as its the same logic
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     time_test = current_time;
@@ -511,7 +558,6 @@ void quanta_sync(PDESWWT *wwt_engine){
 
     // TODO DOCUMENT THIS MORE: for any operation between nodes that can have potential race conditions, it should be done after pause (to prevent race in node) but before send synnc (to prevent race in the other node)
     // TODO add a lock to engine and everything that needs it. notify neighbor is a good example
-    pdes_engine_poll(wwt_engine->engine);
 
 
 
