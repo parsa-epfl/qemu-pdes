@@ -20,7 +20,9 @@ PDESWWT *get_singleton_wwt_engine(){
     return singleton_wwt_engine;
 }
 
-/* Drift tolerance between observed virtual time and expected quantum boundary.
+/* Boundary-landing tolerance: OUR OWN VT vs OUR expected quantum boundary (a self
+ * check — see wwt_within_drift). This is NOT the cross-node message-skew bound below;
+ * keep the two separate.
  * Sequential (icount/RR) mode: cpu_budget is capped by deadline-to-next-timer,
  * so VT lands exactly on every timer — bound is 0.
  * Parallel (MTTCG/quantum) mode: VT advances by quantum_size per barrier
@@ -36,12 +38,38 @@ static int64_t wwt_drift_bound_ns(void){
 #endif
 }
 
+/* Cross-node message-skew tolerance: how far behind OUR VT a PEER's packet timestamp
+ * may legitimately be. Synced peers resync only once per multi-node quantum, so between
+ * syncs a peer can be up to one quantum behind us — in EVERY build (timing included).
+ * Distinct from wwt_drift_bound_ns() (the boundary-landing self bound, legitimately 0 in
+ * the timing build); do not merge the two. Sourced from the engine's own sync period so
+ * it can never diverge from the quantum the engine actually syncs on. */
+static int64_t wwt_msg_skew_bound_ns(PDESWWT *wwt){
+    return wwt->quantum_ns;
+}
+
 /* |actual - expected| <= wwt_drift_bound_ns(). Two-sided — for the quantum
  * boundary sync check where actual must equal expected within tolerance. */
 static bool wwt_within_drift(int64_t actual, int64_t expected){
     int64_t drift = actual - expected;
     int64_t bound = wwt_drift_bound_ns();
     return drift >= -bound && drift <= bound;
+}
+
+/* Open the NORMAL-message gate once BOTH our first sync is set up (sent_first_sync, so
+ * first_sync_virtual_time is real) AND the peer's first sync has arrived
+ * (received_first_sync). Replays any NORMAL packets parked while the gate was shut — they
+ * now translate into the correct frame. SYNC is never gated, so this can't deadlock. */
+static void wwt_open_first_sync_gate(PDESWWT *wwt_engine){
+    PDESEngine *engine = wwt_engine->engine;
+    if (engine->has_first_sync) return;
+    if (!(engine->sent_first_sync && engine->received_first_sync)) return;
+    engine->has_first_sync = true;
+    Message *m;
+    while ((m = (Message *)g_queue_pop_head(engine->deferred_normal)) != NULL){
+        wwt_recivied_callback(wwt_engine, m);   /* gate now open -> processed normally */
+        g_free(m);
+    }
 }
 
 int64_t get_current_virtual_for_sync_message(PDESEngine *engine) {
@@ -137,6 +165,14 @@ void setup_wwt(PDESWWT *wwt_engine){
     wwt_engine->engine->first_sync_virtual_time = current_time;
     printf("WWT: Setup called, setting first sync virtual time to %lu ns.\n", current_time);
 
+    /* Our virtual-time base (first_sync_virtual_time) is now real. Mark it, and open the
+     * NORMAL-message gate if the peer's first sync already arrived. Until the gate is open,
+     * NORMAL packets are parked (see wwt_recivied_callback) so none is time-compared while
+     * first_sync_virtual_time is still its create-time 0 — which is what produced the
+     * "message in the past" aborts. */
+    wwt_engine->engine->sent_first_sync = true;
+    wwt_open_first_sync_gate(wwt_engine);
+
     PDESWWT *wwt = wwt_engine;
 
     // We are always doing barrier in case there are other ops there, but if sync is off we don't wait for neighbors to finish
@@ -164,9 +200,10 @@ void setup_wwt(PDESWWT *wwt_engine){
     // TODO address the bug that may be caused without sync (as you can see multiple sync messages at once)
     wwt_engine->number_of_neighbors_finished = 0;
     printf("WWT: Setup starting at virtual time %lu ns and universal time off: %lu ns.\n", current_time, get_universal_virtual_time(wwt_engine->engine));
-    // TODO increasing this for when resource contention can happen when running things in parallel, needs a better cleaner solution
-    // 500ms one-shot defers the receive poll past first sync; without it a packet that arrives before our first sync goes out can be processed early and break time-bias setup
-    timer_mod(wwt_engine->engine->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+500000000); // 500 milliseconds, just the first time
+    // Kick the receive poll now; the first-sync gate (not a timing delay) is what keeps
+    // NORMAL packets from being processed before our base is set, so the old 500ms one-shot
+    // deferral is no longer needed.
+    timer_mod(wwt_engine->engine->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST));
 }
 
 void send_sync(PDESWWT *wwt_engine){
@@ -201,6 +238,11 @@ void wwt_recivied_callback(void *opaque, Message *msg){
     if(msg->type == MSG_TYPE_SYNC){
         // Received sync message from neighbor
 
+        /* SYNC is never gated. Record the peer's first sync and open the NORMAL gate when
+         * both sides' first syncs are in (replays any parked NORMAL packets). */
+        wwt_engine->engine->received_first_sync = true;
+        wwt_open_first_sync_gate(wwt_engine);
+
         // assert that time difference between nodes can not be more than quanta
         // TODO removed due to the host time poll of underlying engine causing issues, needs to be fixed later, should be ok for later syncs still
         // if (abs(translated_time - current_virtual_time) > wwt_engine->quantum_ns) {
@@ -232,6 +274,18 @@ void wwt_recivied_callback(void *opaque, Message *msg){
         // printf("WWT: Sync received for round %lu (count now %d)\n", msg_round, sync_count_get(wwt_engine->sync_counts, msg_round));
 
     } else if (msg->type == MSG_TYPE_NORMAL){
+        /* Gate: until the first-sync handshake establishes our time base, park NORMAL
+         * packets instead of time-comparing them — otherwise first_sync_virtual_time is
+         * still its create-time 0 and the raw inter-node VT gap reads as a huge "in the
+         * past". Only when syncing (with sync off there's no base to wait for and no skew
+         * check, and the gate would never open). Parked packets are replayed in order by
+         * wwt_open_first_sync_gate once the gate opens. */
+        if (wwt_engine->should_sync && !wwt_engine->engine->has_first_sync) {
+            Message *copy = g_new(Message, 1);
+            *copy = *msg;
+            g_queue_push_tail(wwt_engine->engine->deferred_normal, copy);
+            return;
+        }
         // Normal message, pass to final callback
         // Use message timestamp to process it later at correct virtual time
         MessageReceiveContext *ctx = g_new0(MessageReceiveContext, 1);
@@ -244,15 +298,16 @@ void wwt_recivied_callback(void *opaque, Message *msg){
 
         // Process at schedule or now + 1 which ever is later
         if (wwt_engine->should_sync) {
-            /* Message timestamp may be up to wwt_drift_bound_ns() in our past:
-             * peer's VT could have landed exactly on the boundary while ours
-             * overshot by one PWQ (parallel mode). Future timestamps are
-             * always fine. */
-            int64_t bound = wwt_drift_bound_ns();
+            /* A peer's packet may be up to one multi-node quantum behind our VT: synced
+             * peers only resync once per quantum, so between syncs the peer can lag us by
+             * a quantum. Use the message-skew bound (NOT wwt_drift_bound_ns(), which is the
+             * boundary-landing self bound — 0 in the timing build). Future timestamps are
+             * always fine; the clamp below delivers a slightly-past packet in order. */
+            int64_t bound = wwt_msg_skew_bound_ns(wwt_engine);
             if (translated_time + bound < current_virtual_time_translated) {
-                printf("WWT Engine received message with timestamp %lu ns while current virtual time is %lu (drift bound %ld)\n",
+                printf("WWT Engine received message with timestamp %lu ns while current virtual time is %lu (skew bound %ld)\n",
                        translated_time, current_virtual_time_translated, bound);
-                assert(false && "Received message with timestamp more than drift bound in the past while should_sync is enabled");
+                assert(false && "Received message with timestamp more than one quantum in the past while should_sync is enabled");
             }
             /* Clamp to current time so the scheduled processing timer can't be
              * mod'd to a past virtual time, which would fire immediately and
