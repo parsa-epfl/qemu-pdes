@@ -51,9 +51,7 @@ struct PDESEngine {
     int64_t base_time_diff;
 
     // Checkpoint specific
-    int neighbour_drained;
     QEMUTimer *drain_poll_timer;
-    bool checkpoint_in_progress;
     QEMUTimer *checkpoint_initiate_timer;
     QEMUBH *checkpoint_bh;
 
@@ -80,12 +78,21 @@ struct PDESEngine {
     bool skip_boundry_check_after_checkpoint;
 
     // exit changes
-    bool notified_neighbors_for_exit;
     int ready_to_exit_neighbors;
     bool permitted_to_exit;
     bool ready_to_exit;
     bool end_message_sent;
     bool intent_sent;
+
+    // Control signals queued to ride the next sync (see CTRL_* in pdes-communicator.h). Some are set
+    // from the Flexus thread (can_stop) and consumed on the main thread (send_sync) — accessed via qatomic.
+    // "ckp_init" = checkpoint *initiate* (peer->master "I'm ready"), general to any master-coordinated
+    // checkpoint — NOT init_warmed-specific. The master->peer announcement itself is CTRL_CKP_REQUEST,
+    // which carries an arbitrary snapshot name and works for every master-initiated checkpoint.
+    bool pending_ckp_init;
+    bool pending_intent;
+    bool pending_permission;
+    bool pending_end;
 };
 
 PDESEngine *pdes_engine_create(
@@ -185,7 +192,6 @@ void process_message_at_virtual_time(MessageReceiveContext *opaque);
 
 int64_t get_universal_virtual_time(PDESEngine *engine);
 PDESWWT *get_singleton_wwt_engine();
-int send_initiate_checkpoint_message(PDESEngine *engine);
 void sync_count_increment(GHashTable *table, uint64_t round);
 int sync_count_get(GHashTable *table, uint64_t round);
 void finish_initiate_checkpoint(PDESEngine *engine);
