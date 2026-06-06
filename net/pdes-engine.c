@@ -187,12 +187,11 @@ void set_checkpoint_values_for_master(){
     engine->notified_neighbors = false;
     engine->needs_to_checkpoint = true;
     engine->checkpoint_format = SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE;
-    // TODO this is specific to wwt, need to generalize later, maybe include this in the message
-    PDESWWT *wwt_engine = get_singleton_wwt_engine();
-    engine->checkpoint_quantum_round = wwt_engine->current_quantum_round; // this is specific to wwt, need to generalize later
+    // Round is NOT chosen here: it is committed when send_sync rides the requires_checkpoint flag on
+    // the next barrier message — the round of that sync is the round both nodes checkpoint at.
     char* snapshot_name = "init_warmed";
     snprintf(engine->checkpoint_name, sizeof(engine->checkpoint_name), "%s", snapshot_name);
-    printf("Setting checkpoint values for master, snapshot name: %s, format: %d, quantum round: %lu\n", engine->checkpoint_name, engine->checkpoint_format, engine->checkpoint_quantum_round);
+    printf("Setting checkpoint values for master, snapshot name: %s, format: %d\n", engine->checkpoint_name, engine->checkpoint_format);
     // For now skipping
 }
 void process_message(PDESEngine *engine, Message *msg) {
@@ -264,6 +263,7 @@ void process_message(PDESEngine *engine, Message *msg) {
             engine->checkpoint_quantum_round = quantum_round;
 
             printf("Parsed checkpoint initiation message, snapshot name: %s, format: %d, quantum round: %lu\n", engine->checkpoint_name, format, quantum_round);
+            // printf("[CKPT] peer adopted ckpt_round=%lu while current_round=%lu (needs_to_checkpoint set)\n", quantum_round, get_singleton_wwt_engine()->current_quantum_round);
 
 
 
