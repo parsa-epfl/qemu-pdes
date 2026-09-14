@@ -14,110 +14,105 @@
 #include "middleware/libqflex/libqflex-legacy-api.h"
 #endif
 
-// TODO this should be generlized to multiple neighbours later
-// For now singleton pdes engine
-extern PDESEngine *singleton_engine = NULL;
+// The ONE global causality engine of this process. Links register here; every process-wide
+// decision (pause, checkpoint, exit) reads/writes this struct — never per-link copies.
+static PDESEngine pdes_engine = {0};
 
-PDESEngine *get_singleton_engine(){
-    return singleton_engine;
+PDESEngine *pdes_engine_get(void){
+    return &pdes_engine;
 }
 
+PDESEngine *pdes_engine_create(bool master, bool phantom){
+    if (pdes_engine.links == NULL){
+        pdes_engine.links = g_ptr_array_new();
+        // Machine-level flags check in from the FIRST netdev's options.
+        // TODO: deliver machine/strategy/engine-level values once via a separate plugin/config
+        // channel instead of repeating them per -netdev.
+        pdes_engine.master = master;
+        pdes_engine.phantom = phantom;
+        pdes_engine.vt_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);   // soft seed; finalized at first setup_wwt
 
-int64_t get_current_virtual_for_normal_message(PDESEngine *engine) {
-    return get_universal_virtual_time(engine) + engine->latencyns;
+        // A phantom process (no measurement output) is always ready to exit — it rides CTRL_CLEANUP.
+        if (phantom) qatomic_set(&pdes_engine.self_ready, true);
+    } else {
+        // Machine-level flags must be identical on every -netdev of this process.
+        assert(pdes_engine.master == master &&
+               "PDES master flag differs between netdevs of one process (must be machine-uniform)");
+        assert(pdes_engine.phantom == phantom &&
+               "PDES phantom flag differs between netdevs of one process (must be machine-uniform)");
+    }
+    return &pdes_engine;
 }
 
-int64_t get_current_virtual_for_destroy_message(PDESEngine *engine) {
-    return get_universal_virtual_time(engine);
+// Machine flag lives on the engine (checked in at registration), never per link.
+bool pdes_engine_is_master(void){
+    return pdes_engine.master;
 }
 
-PDESEngine *pdes_engine_create(
-    const char *shm_send,
-    const char *shm_recv,
-    bool sync,
-    int64_t latencyns,
-    PDESRecvCallback cb,
-    void *opaque,
-    PauseStatusCallBack pause_status_cb,
-    void *pause_status_opaque,
-    int64_t first_sync_virtual_time,
-    bool master,
-    bool phantom
-) {
-    // Show error if singleton was created before
-    assert(singleton_engine == NULL && "Singleton engine already created");
-    PDESEngine *engine = g_new0(PDESEngine, 1);
-    engine->comm = pdes_comm_create(shm_send, shm_recv);
-    engine->needs_sync = sync;
-    engine->latencyns = latencyns;
-    engine->recv_cb = cb;
-    engine->recv_opaque = opaque;
-    engine->has_first_sync = false;
-    engine->sent_first_sync = false;
-    engine->received_first_sync = false;
-    engine->deferred_normal = g_queue_new();
-    engine->waiting_for_quanta = false;
-    engine->base_diff = 0;
-    engine->paused = false;
-    engine->pause_status_cb = pause_status_cb;
-    engine->pause_status_opaque = pause_status_opaque;
+/* Process paused = any link paused. Per-link flags with acquire loads — no shared counter, no
+ * lock, no cross-link cacheline contention. */
+bool pdes_engine_paused(void){
+    for (int i = 0; i < pdes_link_count(); i++){
+        if (qatomic_load_acquire(&pdes_link_at(i)->paused)) return true;
+    }
+    return false;
+}
 
-    engine->first_sync_virtual_time = first_sync_virtual_time;
-    engine->caclulated_time_diff = false;
-    engine->base_time_diff = 0;
+/* Exit gate. The process terminates when every link's machine reached its end state.
+ * Master process: AND of cleanup_sent over ALL links (reports arrive uniformly on every link,
+ * a local peer's included). Peer process: cleanup_received on any link. */
+bool pdes_engine_may_stop(void){
+    if (pdes_link_count() == 0) return true;
+    if (pdes_engine_is_master()){
+        for (int i = 0; i < pdes_link_count(); i++){
+            if (!qatomic_read(&pdes_link_at(i)->cleanup_sent)) return false;
+        }
+        return true;
+    }
+    for (int i = 0; i < pdes_link_count(); i++){
+        if (qatomic_read(&pdes_link_at(i)->cleanup_received)) return true;
+    }
+    return false;
+}
 
-    engine->master = master;
-    engine->init_flag = 0;
-    engine->master_init = false;
-    engine->pause_bh = NULL;
-    engine->needs_to_checkpoint = false;
-    engine->notified_neighbors = false;
-    engine->boundry_checkpoint_bh = NULL;
-    engine->skip_boundry_check_after_checkpoint = false;
-    engine->phantom = phantom;
-    // A phantom is always ready to exit (no measurement output): seed self_ready so it just rides the
-    // master's CTRL_CLEANUP. Safe even when it checkpoints — the master's release gate waits on the
-    // post-save CTRL_CKP_DONE, not on this flag.
-    engine->self_ready = phantom;
-    engine->ready_peers = 0;
-    engine->cleanup_sent = false;
-    engine->cleanup_received = false;
-    engine->ready_sent = false;
-    engine->pending_ckp_init = false;
-    engine->fw_exit_after_checkpoint = false;
-    engine->pending_ckp_done = false;
-    engine->ckp_done_peers = 0;
+/* Init-warm handshake: every link's peer has sent CTRL_CKP_INIT (emission is uniform — every
+ * machine reports on every link, so a local pair's endpoints report to each other). */
+bool pdes_engine_init_peers_ready(void){
+    int inits = 0;
+    for (int i = 0; i < pdes_link_count(); i++){
+        inits += pdes_link_at(i)->init_flag;
+    }
+    return inits >= pdes_link_count();
+}
 
-
-
-    engine->msg_rec_poll_timer = timer_new_ns(QEMU_CLOCK_HOST, pdes_engine_poll, engine);
-    // Schedule it IMMEDIATELY
-
-    // TODO look into optimizing this
-    timer_mod(engine->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+50000); // 5 microseconds
-
-    int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    // TODO remove this field
-    engine->first_sync_time = current_time;
-
-    singleton_engine = engine;
-    printf(">>>>>>> NET_INIT_PDES CALLED <<<<<<<\n");
-    return engine;
+/* Master CLEANUP release: total READY (or post-checkpoint CKP_DONE) reports across all links
+ * vs the number of links — reports arrive uniformly on every link, a local peer's included. */
+bool pdes_engine_peers_done(void){
+    bool fw_exit = pdes_engine.fw_exit_after_checkpoint;
+    int done = 0;
+    for (int i = 0; i < pdes_link_count(); i++){
+        PDESLink *link = pdes_link_at(i);
+        done += fw_exit ? qatomic_read(&link->ckp_done_peers)
+                        : qatomic_read(&link->ready_peers);
+    }
+    return done >= pdes_link_count();
 }
 
 
 // TODO clean this up, destroying needs clean up
-void destroy_strategy(){
-    PDESWWT *wwt_engine = get_singleton_wwt_engine();
-    if (wwt_engine != NULL){
-        // remove the sync timer
-        if (wwt_engine->sync_check_timer != NULL){
-            timer_free(wwt_engine->sync_check_timer);
-            wwt_engine->sync_check_timer = NULL;
+void destroy_strategy(void){
+    for (int i = 0; i < pdes_link_count(); i++){
+        PDESLink *link = pdes_link_at(i);
+        if (link->sync_check_timer != NULL){
+            timer_free(link->sync_check_timer);
+            link->sync_check_timer = NULL;
         }
     }
 }
-void pdes_engine_destroy(PDESEngine *engine) {
+void pdes_engine_destroy(void) {
+    // N netdevs each call cleanup; the teardown/exit below must run once per process.
+    if (pdes_engine.terminated) return;
+    pdes_engine.terminated = true;
     // Additive, log-only: report cumulative guest data moved over the PDES wire (bytes + #chunks).
     // Gated — only when QFLEX_MEASURE_DATA_MOVEMENT is set (generate-test-communication); off normally.
     if (pdes_data_measure_enabled()) {
@@ -135,12 +130,8 @@ void pdes_engine_destroy(PDESEngine *engine) {
         printf("[CKPT-INFLIGHT] exiting with %d undelivered scheduled messages (expected at window end)\n",
                pdes_inflight_count());
     }
-    if(engine->needs_to_checkpoint){
-        // Create bh
-        if (!engine->boundry_checkpoint_bh){
-            engine->boundry_checkpoint_bh = qemu_bh_new(create_checkpoint_bh, true);
-        }
-        qemu_bh_schedule(engine->boundry_checkpoint_bh);
+    if(pdes_engine.needs_to_checkpoint){
+        pdes_engine_schedule_checkpoint_bh(true);
     }else{
         destroy_strategy();
 #ifdef CONFIG_LIBQFLEX
@@ -150,102 +141,126 @@ void pdes_engine_destroy(PDESEngine *engine) {
     }
 }
 
-int pdes_engine_send(PDESEngine *engine, Message *msg) {
+
+// TX stack: guest app send() -> guest kernel net stack -> guest NIC driver (virtio-net/e1000: TX ring + doorbell MMIO) -> vmexit -> qemu NIC device model TX -> qemu net core (qemu_send_packet to peer nc) -> pdes_net_receive -> wwt_send | send_sync (barrier) -> [HERE pdes_engine_send: enqueue + full-ring retry] -> pdes_comm_send -> shm ring
+int pdes_engine_send(PDESLink *link, Message *msg) {
     /* TODO: Add your PDES decision logic here */
-    if (engine->first_sync_time == -1){
-        if (msg->type == MSG_TYPE_SYNC){
-            // TODO remove this field
-            engine->first_sync_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        } else {
-            // Should not happen, as first message should be sync
-            assert(false && "First message sent is not a sync message");
+    int ret;
+    while ((ret = pdes_comm_send(link->comm, msg)) == -EAGAIN) {
+        // Full ring: its reader may be a link of this very process, whose poll timer shares our
+        // blocked main loop — run every local poll inline (a remote reader drains itself).
+        for (int i = 0; i < pdes_link_count(); i++) {
+            pdes_engine_poll(pdes_link_at(i));
         }
+        usleep(1);
     }
-    return pdes_comm_send(engine->comm, msg);
+    return ret;
 }
 
 
+/* Master-side round commit at ARM time: the next round no announcing link has sent yet — the
+ * highest current (aligned) round, +1 if any link already sent this round's sync (a flag can only
+ * ride the next one). For one link this equals the old commit-at-announce semantics exactly. */
+static uint64_t pdes_engine_commit_round(void){
+    uint64_t commit_round = 0;
+    bool sent_this_round = false;
+    for (int i = 0; i < pdes_link_count(); i++){
+        PDESLink *link = pdes_link_at(i);
+        commit_round = link->current_quantum_round;
+        if (link->finished_quantum) sent_this_round = true;
+    }
+    return commit_round + (sent_this_round ? 1 : 0);
+}
 
 void initiate_checkpoint_master(void *context){
     printf("Master initiating checkpoint after receiving initiation message from neighbor...\n");
-    PDESEngine *engine = get_singleton_engine();
-    if (!engine->master){
+    if (!pdes_engine_is_master()){
         assert(false && "Only master should receive checkpoint initiation callback");
     }
     printf("Master initiating systemic snapshot save for checkpoint initiation...\n");
     save_snapshot("init_warmed",
                 true, NULL, false, NULL, SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE, NULL);
-    qemu_bh_delete(engine->checkpoint_bh);
+    qemu_bh_delete(pdes_engine.checkpoint_bh);
     printf("Master completed systemic snapshot save for checkpoint initiation.\n");
 
     return;
 }
 // Master-side: stage a master-initiated checkpoint of the given name for ALL peers. The name is a
 // parameter (NOT hardcoded to init_warmed) so this is the general "master tells peers to checkpoint"
-// entry point — send_sync then rides CTRL_CKP_REQUEST + this name on the next barrier and each peer
-// adopts it and checkpoints at the agreed round.
+// entry point — send_sync then rides CTRL_CKP_REQUEST + this name on the committed round's barrier
+// and each peer adopts it and checkpoints at the agreed round.
+// Arm-time reset of every link's announce/hold latches (HEAD reset notified_neighbors at arm): a
+// re-arm landing between save_snapshot's return and the rewake would otherwise never announce.
+static void pdes_engine_reset_link_latches(void){
+    for (int i = 0; i < pdes_link_count(); i++){
+        pdes_link_at(i)->notified_neighbors = false;
+        pdes_link_at(i)->ckpt_holding = false;
+    }
+}
+
 void set_checkpoint_values_for_master(const char *snapshot_name){
-    // if master is ready to initiate checkpoint start it
-    PDESEngine *engine = get_singleton_engine();
+    // Idempotent: init-ready can be observed by more than one path (a late CTRL_CKP_INIT after the
+    // master's own savevm attempt already armed) — arming twice would re-commit the round.
+    if (pdes_engine.needs_to_checkpoint) return;
     printf("Master is already initialized, initiating checkpoint immediately.\n");
-    // TODO Make this repeated part into a function
-    engine->notified_neighbors = false;
-    engine->needs_to_checkpoint = true;
-    engine->checkpoint_format = SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE;
-    // Round is NOT chosen here: it is committed when send_sync rides the requires_checkpoint flag on
-    // the next barrier message — the round of that sync is the round both nodes checkpoint at.
-    snprintf(engine->checkpoint_name, sizeof(engine->checkpoint_name), "%s", snapshot_name);
-    printf("Setting checkpoint values for master, snapshot name: %s, format: %d\n", engine->checkpoint_name, engine->checkpoint_format);
+    pdes_engine_reset_link_latches();
+    pdes_engine.needs_to_checkpoint = true;
+    pdes_engine.checkpoint_format = SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE;
+    snprintf(pdes_engine.checkpoint_name, sizeof(pdes_engine.checkpoint_name), "%s", snapshot_name);
+    pdes_engine.checkpoint_round = pdes_engine_commit_round();
+    pdes_engine.round_committed = true;
+    printf("Setting checkpoint values for master, snapshot name: %s, format: %d, round: %lu\n",
+           pdes_engine.checkpoint_name, pdes_engine.checkpoint_format, pdes_engine.checkpoint_round);
     // init_warmed is the last coordinated checkpoint of the init phase: flag it final so CTRL_CKP_FINAL
     // rides the request. Every node (master + peers, including a phantom peer) then writes it and joins the
     // exit handshake, instead of the master destroying the engine and exiting while peers block in sync and
     // get SIGKILLed. The master broadcasts CTRL_CLEANUP only once it has every node's CTRL_CKP_DONE
     // (set post-save), so no node is torn down mid-write.
     if (strcmp(snapshot_name, "init_warmed") == 0){
-        engine->fw_exit_after_checkpoint = true;
+        pdes_engine.fw_exit_after_checkpoint = true;
     }
-    // For now skipping
 }
-void process_message(PDESEngine *engine, Message *msg) {
+
+// RX stack: shm ring -> pdes_comm_recv -> pdes_engine_poll -> [HERE process_message: intake + CTRL bits] -> wwt_recivied_callback -> process_message_at_virtual_time -> pdes_recv_callback -> qemu net core (qemu_send_packet) -> qemu NIC device model RX (DMA into guest ring + IRQ) -> guest NIC driver ISR -> guest kernel net stack -> guest app recv()
+void process_message(PDESLink *link, Message *msg) {
 
     // Make sure the message goes up the chain before doing anything else
-    engine->recv_cb(engine->recv_opaque, msg);
+    wwt_recivied_callback(link, msg);
 
-
-    // printf("PDES Engine received message of type %u with timestamp %lu ns and len %u bytes.\n", msg->type, msg->ts_ns, msg->len);
-
-    // All control signals now ride the sync (CTRL_* bits in the byte at offset sizeof(round)); they are
+    // All control signals ride the sync (CTRL_* bits in the byte at offset sizeof(round)); they are
     // therefore consumed at the quantum barrier when sync is on, and immediately (via the poll) when
-    // off. The checkpoint REQUEST (CTRL_CKP_REQUEST) is handled in wwt_recivied_callback (recv_cb,
-    // already run above); here we handle the exit handshake + checkpoint-init effects. PERMISSION is
-    // processed before END so a single sync carrying both keeps the "permitted before END" invariant.
+    // off. The checkpoint REQUEST (CTRL_CKP_REQUEST) is handled in wwt_recivied_callback (already
+    // run above); here we handle the exit handshake + checkpoint-init effects.
     if (msg->type == MSG_TYPE_SYNC){
         uint8_t ctrl = (msg->len > sizeof(uint64_t)) ? msg->data[sizeof(uint64_t)] : 0;
         if (ctrl & CTRL_CKP_INIT){
-            engine->init_flag++;
-            if (engine->master && engine->init_flag == 1 && engine->master_init){
+            link->init_flag++;
+            // Fire once every link's peer is ready AND the master itself is (master_init);
+            // set_checkpoint_values_for_master is idempotent, so a late duplicate can't re-arm.
+            if (pdes_engine_is_master() && pdes_engine_get()->master_init && pdes_engine_init_peers_ready()){
                 set_checkpoint_values_for_master("init_warmed");
             }
         }
-        if ((ctrl & CTRL_READY) && engine->master){
-            qatomic_inc(&engine->ready_peers);   // a peer's Flexus is ready to stop
+        if ((ctrl & CTRL_READY) && pdes_engine_is_master()){
+            qatomic_inc(&link->ready_peers);   // a peer's Flexus is ready to stop
         }
-        if ((ctrl & CTRL_CKP_DONE) && engine->master){
-            qatomic_inc(&engine->ckp_done_peers);   // a peer's coordinated checkpoint is on disk
+        if ((ctrl & CTRL_CKP_DONE) && pdes_engine_is_master()){
+            qatomic_inc(&link->ckp_done_peers);   // a peer's coordinated checkpoint is on disk
         }
         if (ctrl & CTRL_CLEANUP){
-            qatomic_set(&engine->cleanup_received, true);   // master says: terminate
+            qatomic_set(&link->cleanup_received, true);   // master says: terminate
         }
     }
 
 }
 
+// RX stack: shm ring -> pdes_comm_recv -> [HERE pdes_engine_poll: drain this link's recv ring] -> process_message -> wwt_recivied_callback -> process_message_at_virtual_time -> pdes_recv_callback -> qemu net core (qemu_send_packet) -> qemu NIC device model RX (DMA into guest ring + IRQ) -> guest NIC driver ISR -> guest kernel net stack -> guest app recv()
 void pdes_engine_poll(void *opaque) {
-    PDESEngine *engine = opaque;
+    PDESLink *link = opaque;
 
     while(true){
         Message msg;
-        int res = pdes_comm_recv(engine->comm, &msg);
+        int res = pdes_comm_recv(link->comm, &msg);
         if (res == NO_MESSAGE) {
             // No message to process
             break;
@@ -255,117 +270,189 @@ void pdes_engine_poll(void *opaque) {
             break;
         } else {
             // Message received, process it
-            process_message(engine, &msg);
+            process_message(link, &msg);
         }
     }
     // TODO add a flag so that when calling this manually we don't reschedule again and again
-    // schedule_poll(engine);
+    // schedule_poll(link);
 }
 
 void schedule_poll(void *opaque){
     // getting rid of poll here
     printf("!!!!!!!!!!! should not be called TODO be removed !!!!!!!!!!!\n");
-    PDESEngine *engine = opaque;
-    timer_mod(engine->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+5000000);
+    PDESLink *link = opaque;
+    timer_mod(link->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+5000000);
 }
 
-/* Flag-only cooperative pause: never stop vCPU threads here (we're on a
- * virtual-time timer; vm_stop would freeze the recovery timer). PWQ-side
- * gates in dynamic_barrier.c (MTTCG) and tcg-accel-ops-rr.c (RR) read this. */
+/* Flag-only cooperative pause of ONE link, engine-level edge decision by checking all links: never
+ * stop vCPU threads here (we're on a virtual-time timer; vm_stop would freeze the recovery timer).
+ * PWQ-side gates in dynamic_barrier.c (MTTCG) and tcg-accel-ops-rr.c (RR) read pdes_engine_paused.
+ * Per-link flag, single writer (main thread), release stores — a play on another link can never
+ * negate this link's pause. Flexus pauses only on the process's 0->1 edge. */
 void pdes_pause(void *opaque){
-    PDESEngine *engine = opaque;
-    qatomic_set(&engine->paused, true);
+    PDESLink *link = opaque;
+    if (qatomic_read(&link->paused)) return;
+    bool first = !pdes_engine_paused();   // edge over the OTHER links, before publishing ours
+    qatomic_store_release(&link->paused, true);
+    if (first){
 #ifdef CONFIG_LIBQFLEX
-    if (flexus_api.pause != NULL){
-        flexus_api.pause();
-    }else if(flexus_api.stop != NULL){
-        assert(false && "Flexus resume API is not implemented, but stop API is implemented, this should not happen as both should be implemented together");
-    }
+        if (flexus_api.pause != NULL){
+            flexus_api.pause();
+        }else if(flexus_api.stop != NULL){
+            assert(false && "Flexus resume API is not implemented, but stop API is implemented, this should not happen as both should be implemented together");
+        }
 #endif
+    }
 }
 
 
 void pdes_play(void *opaque){
-    PDESEngine *engine = opaque;
+    PDESLink *link = opaque;
+    if (!qatomic_read(&link->paused)) return;   // a link that never paused cannot negate another's pause
+    qatomic_store_release(&link->paused, false);
+    if (!pdes_engine_paused()){                 // last-link edge: no link paused anymore
 #ifdef CONFIG_LIBQFLEX
-    if (flexus_api.resume != NULL){
-        flexus_api.resume();
-    }else if(flexus_api.stop != NULL){
-        assert(false && "Flexus resume API is not implemented, but stop API is implemented, this should not happen as both should be implemented together");
-    }
+        if (flexus_api.resume != NULL){
+            flexus_api.resume();
+        }else if(flexus_api.stop != NULL){
+            assert(false && "Flexus resume API is not implemented, but stop API is implemented, this should not happen as both should be implemented together");
+        }
 #endif
-    qatomic_set(&engine->paused, false);
+    }
 }
 
 
 
-// Persist the link's in-flight traffic across the snapshot. The barrier guarantees nothing with
+// Persist every link's in-flight traffic across the snapshot. The barrier guarantees nothing with
 // delivery-ts <= the boundary is pending, but messages sent DURING the checkpoint round deliver in the
 // next round (ts=send+latency) — those are real wire state and must survive the cut. Drain the recv
-// ring first so sync=false saves (boot) don't leave unconsumed messages behind either.
-int pdes_drain(PDESEngine *engine, char * snapshot_name, SnapshotFormat format) {
+// rings first so sync=false saves (boot) don't leave unconsumed messages behind either.
+int pdes_drain(const char *snapshot_name, SnapshotFormat format) {
 #ifdef CONFIG_LIBQFLEX
     assert(format == SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE && "qemu fork: pdes_drain only supports SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE");
 #endif
-    pdes_engine_poll(engine);   // loops until the ring is empty; residue becomes scheduled deliveries
-    if (engine->deferred_normal && !g_queue_is_empty(engine->deferred_normal)) {
-        // These are NOT persisted — saving now would silently drop them. Fail the savevm loudly.
-        printf("[CKPT-INFLIGHT] %s: ERROR %u messages parked in deferred_normal at save (pre-first-sync gate) — aborting snapshot to avoid dropping them\n",
-               snapshot_name, g_queue_get_length(engine->deferred_normal));
-        return -1;
+    (void)format;
+    for (int i = 0; i < pdes_link_count(); i++){
+        PDESLink *link = pdes_link_at(i);
+        pdes_engine_poll(link);   // loops until the ring is empty; residue becomes scheduled deliveries
+        if (link->deferred_normal && !g_queue_is_empty(link->deferred_normal)) {
+            // These are NOT persisted — saving now would silently drop them. Fail the savevm loudly.
+            printf("[CKPT-INFLIGHT] %s: ERROR link %d has %u messages parked in deferred_normal at save (pre-first-sync gate) — aborting snapshot to avoid dropping them\n",
+                   snapshot_name, i, g_queue_get_length(link->deferred_normal));
+            return -1;
+        }
     }
-    int count = pdes_inflight_count();
-    if (count > 0) {
-        printf("[CKPT-INFLIGHT] %s: saving %d undelivered messages\n", snapshot_name, count);
-        return pdes_inflight_save_json(snapshot_name);
+    for (int i = 0; i < pdes_link_count(); i++){
+        PDESLink *link = pdes_link_at(i);
+        int count = pdes_inflight_count_link(link);
+        if (count > 0) {
+            printf("[CKPT-INFLIGHT] %s: link %d saving %d undelivered messages\n", snapshot_name, i, count);
+            if (pdes_inflight_save_json(snapshot_name, link) < 0) return -1;
+            continue;
+        }
+        // Remove any stale json from a previous run of this snapshot name, so a re-run can never
+        // restore another run's in-flight traffic.
+        char *stale = get_json_file_name_link(snapshot_name, i);
+        unlink(stale);
+        g_free(stale);
+        printf("[CKPT-INFLIGHT] %s: link %d none in flight\n", snapshot_name, i);
     }
-    // Remove any stale json from a previous run of this snapshot name, so a re-run can never
-    // restore another run's in-flight traffic.
-    char *stale = get_json_file_name(snapshot_name);
-    unlink(stale);
-    g_free(stale);
-    printf("[CKPT-INFLIGHT] %s: none in flight\n", snapshot_name);
     return 0;
+}
+
+/* Savevm defer: arm the engine and return true (caller defers to the quantum barrier); false when
+ * there is no PDES or a checkpoint is already armed (caller proceeds into the real save path).
+ * Master arm commits the round; a peer's own arm (FW placeholder) stays uncommitted — the master's
+ * CTRL_CKP_REQUEST overwrites name/format and commits the round on adoption, as before. */
+bool pdes_savevm_defer(const char *name, SnapshotFormat format){
+    if (pdes_link_count() == 0) return false;
+    if (pdes_engine.needs_to_checkpoint) return false;
+    // Rounds are only comparable across links when their quanta AND time frames match;
+    // checkpointing is the one place that needs the alignment, so enforce it here, not on every config.
+    for (int i = 1; i < pdes_link_count(); i++){
+        assert(pdes_link_at(i)->quantum_ns == pdes_link_at(0)->quantum_ns &&
+               "multi-link checkpoint requires equal link latencies (quantum per link)");
+    }
+    pdes_engine_reset_link_latches();
+    pdes_engine.needs_to_checkpoint = true;
+    snprintf(pdes_engine.checkpoint_name, sizeof(pdes_engine.checkpoint_name), "%s", name ? name : "snapshot");
+    pdes_engine.checkpoint_format = format;
+    if (pdes_engine_is_master()){
+        pdes_engine.checkpoint_round = pdes_engine_commit_round();
+        pdes_engine.round_committed = true;
+    }
+    printf("Savevm: checkpoint requested with name %s and format %d\n", name ? name : "snapshot", format);
+    return true;
+}
+
+/* Loadvm side: restore each link's own in-flight file with that link's delivery callback. */
+int pdes_engine_restore_inflight(const char *name){
+    int total = 0;
+    for (int i = 0; i < pdes_link_count(); i++){
+        int ret = pdes_inflight_restore_and_schedule_link(name, pdes_link_at(i));
+        if (ret < 0) return ret;
+        total += ret;
+    }
+    return total;
+}
+
+/* The ONE engine-level checkpoint bh: N links reaching the committed round must produce exactly one
+ * save_snapshot. Returns true if it scheduled (false: already scheduled). */
+bool pdes_engine_schedule_checkpoint_bh(bool exit_after){
+    if (pdes_engine.checkpoint_bh == NULL){
+        pdes_engine.checkpoint_bh = qemu_bh_new(create_checkpoint_bh, (void *)(uintptr_t)exit_after);
+        qemu_bh_schedule(pdes_engine.checkpoint_bh);
+        return true;
+    }
+    return false;
+}
+
+void pdes_engine_clear_checkpoint_bh(void){
+    if (pdes_engine.checkpoint_bh != NULL){
+        qemu_bh_delete(pdes_engine.checkpoint_bh);
+        pdes_engine.checkpoint_bh = NULL;
+    }
+}
+
+/* FW run complete (WormCache took its final periodic snapshot): arm exit-after-checkpoint on the
+ * master so the final coordinated checkpoint drives the exit handshake. */
+void pdes_engine_fw_complete(void){
+    if (pdes_engine_is_master()) pdes_engine.fw_exit_after_checkpoint = true;
 }
 
 
 
 
-void finish_initiate_checkpoint(PDESEngine *engine){
+void finish_initiate_checkpoint(void){
     printf("========================GOT signal for initiate_checkpoint========================\n");
-    // printf("+++++++++++++ Skipping checkpoint initiation because this is not implemented yet, just returning. +++++++++++++\n");
-    // return;
-    if (engine->master){
-        // This is master, we can start checkpoint immediately
-        // TODO expand this to multiple nodes
-        engine->master_init = true;
-
-        if (engine->init_flag >= 1){
+    if (pdes_engine_is_master()){
+        pdes_engine.master_init = true;
+        // Uniform reporting: the master's readiness rides its links too (a master recipient counts
+        // every link's report — so a local pair's endpoints satisfy each other's count).
+        qatomic_set(&pdes_engine.ckp_init, true);
+        if (pdes_engine_init_peers_ready()){
             printf("Master received checkpoint initiation message, initiating checkpoint immediately.\n");
-            // pdes_drain(engine, "init_warmed", SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE);
-
             // Make sure neighbors know they can checkpoint at end of quantum
             // and set flags for our selves as well
             set_checkpoint_values_for_master("init_warmed");
             printf("Master sent drain start message for checkpoint initiation to neighbors, waiting for neighbors to drain and checkpoint.\n");
         }else{
             printf("Master received checkpoint initiation message, but init flag is not set, marking master as ready and waiting for next checkpoint initiation message.\n");
-            return;
         }
     }else{
-        engine->pending_ckp_init = true;   // rides the next sync (CTRL_CKP_INIT)
+        // Machine fact: this machine is ready to checkpoint. Each link announces it
+        // on its own next sync (CTRL_CKP_INIT via its ckp_init_sent latch).
+        qatomic_set(&pdes_engine.ckp_init, true);
         printf("Checkpoint init queued on sync for master.\n");
     }
 }
 
-bool can_stop(PDESEngine *engine){
-    /* Runs on the Flexus thread. Record that this node's Flexus is ready to stop (send_sync reads this
-     * on the main thread to emit CTRL_READY / CTRL_CLEANUP) and report whether we may terminate yet.
-     * Never blocks: the master terminates once it has broadcast CLEANUP, a peer once it has received it.
-     * qatomic because send_sync/process_message touch these on the main thread. */
-    qatomic_set(&engine->self_ready, true);
-    if (engine->master){
-        return qatomic_read(&engine->cleanup_sent);
-    }
-    return qatomic_read(&engine->cleanup_received);
+bool can_stop(void){
+    /* Runs on the Flexus thread. Record that this process's Flexus is ready to stop (send_sync reads
+     * this on the main thread to emit CTRL_READY / CTRL_CLEANUP) and report whether we may terminate
+     * yet. Never blocks: the master terminates once it has broadcast CLEANUP on every link, a
+     * peer once it has received it. qatomic because send_sync/process_message touch these on the main
+     * thread. */
+    qatomic_set(&pdes_engine.self_ready, true);
+    return pdes_engine_may_stop();
 }

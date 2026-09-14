@@ -8,27 +8,27 @@
 
 typedef struct PDESNetState {
     NetClientState nc;
-    PDESWWT *engine;
+    PDESLink *link;
 } PDESNetState;
 
 static void pdes_net_cleanup(NetClientState *nc) {
     PDESNetState *s = DO_UPCAST(PDESNetState, nc, nc);
-    if (s->engine) {
-        pdes_engine_destroy(s->engine);
+    if (s->link) {
+        pdes_engine_destroy();   // engine teardown is process-level; runs once
     }
 }
 
+// TX stack: guest app send() -> guest kernel net stack -> guest NIC driver (virtio-net/e1000: TX ring + doorbell MMIO) -> vmexit -> qemu NIC device model TX -> qemu net core (qemu_send_packet to peer nc) -> [HERE pdes_net_receive: netdev backend] -> wwt_send -> pdes_engine_send -> pdes_comm_send -> shm ring
 static ssize_t pdes_net_receive(NetClientState *nc, const uint8_t *buf, size_t size) {
-    // printf("^^^^^^^^^^^^^^ PDES Netdev receive (request to send) called with packet of length %zu ^^^^^^^^^^^^^^ \n", size);
     PDESNetState *s = DO_UPCAST(PDESNetState, nc, nc);
-    int ret = wwt_send(s->engine, buf, size);
+    int ret = wwt_send(s->link, buf, size);
     // printf("^^^^^^^^^^^^^^ PDES Netdev sending packet of length %zu with return value %d^^^^^^^^^^^^^^ \n", size, ret);   
     return (ret < 0) ? ret : size;
 }
 
+// RX stack: shm ring -> pdes_comm_recv -> pdes_engine_poll -> process_message -> wwt_recivied_callback -> process_message_at_virtual_time -> [HERE pdes_recv_callback] -> qemu net core (qemu_send_packet) -> qemu NIC device model RX (DMA into guest ring + IRQ) -> guest NIC driver ISR -> guest kernel net stack -> guest app recv()
 static void pdes_recv_callback(void *opaque, const uint8_t *data, size_t len) {
     NetClientState *nc = opaque;
-    // printf("^^^^^^^^^^^^^^ PDES Netdev received packet of length %zu^^^^^^^^^^^^^^ \n", len);
     int res = qemu_send_packet(nc, data, len);
     if (res <= 0) {
         // Packet was dropped — need to handle this
@@ -55,7 +55,7 @@ int net_init_pdes(const Netdev *netdev, const char *name, NetClientState *peer, 
     // a checkpoint; that is never dropped because the master's checkpoint-exit gate keys on CTRL_CKP_DONE
     // (post-save), not on this early CTRL_READY.
     bool phantom = pdes_opts->has_phantom && pdes_opts->phantom;
-    s->engine = pdes_engine_wwt_create(pdes_opts->shm_send, pdes_opts->shm_recv, pdes_opts->sync, pdes_opts->latencyns, pdes_recv_callback, nc, pdes_opts->master, phantom);
+    s->link = pdes_engine_wwt_create(pdes_opts->shm_send, pdes_opts->shm_recv, pdes_opts->sync, pdes_opts->latencyns, pdes_recv_callback, nc, pdes_opts->master, phantom);
 
 
 

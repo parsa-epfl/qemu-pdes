@@ -11,6 +11,7 @@
 typedef struct ScheduledMessage {
     Message msg;
     int64_t scheduled_time_ns;
+    PDESLink *owner;   // link this message is in flight on (per-link save/restore)
     QLIST_ENTRY(ScheduledMessage) next;
 } ScheduledMessage;
 
@@ -22,20 +23,31 @@ int get_number_of_inflight_messages() {
     return pending_count;
 }
 
-void pdes_inflight_add(Message *msg, int64_t scheduled_time_ns) {
+void pdes_inflight_add(Message *msg, int64_t scheduled_time_ns, PDESLink *owner) {
     ScheduledMessage *entry = g_new0(ScheduledMessage, 1);
     entry->msg = *msg;
     entry->scheduled_time_ns = scheduled_time_ns;
+    entry->owner = owner;
     QLIST_INSERT_HEAD(&pending_messages, entry, next);
     pending_count++;
     // printf("PEDS pending message added, total pending count: %d\n", pending_count);
 }
 
-void pdes_inflight_remove(Message *msg, int64_t scheduled_time_ns) {
+int pdes_inflight_count_link(PDESLink *owner) {
+    ScheduledMessage *entry;
+    int count = 0;
+    QLIST_FOREACH(entry, &pending_messages, next) {
+        if (entry->owner == owner) count++;
+    }
+    return count;
+}
+
+void pdes_inflight_remove(Message *msg, int64_t scheduled_time_ns, PDESLink *owner) {
     ScheduledMessage *entry, *tmp;
     // TODO change to hashmap, because this for can become an overhead on each message popping
     QLIST_FOREACH_SAFE(entry, &pending_messages, next, tmp) {
-        if (entry->scheduled_time_ns == scheduled_time_ns &&
+        if (entry->owner == owner &&
+            entry->scheduled_time_ns == scheduled_time_ns &&
             entry->msg.len == msg->len &&
             memcmp(entry->msg.data, msg->data, msg->len) == 0) {
             QLIST_REMOVE(entry, next);
@@ -53,10 +65,18 @@ void pdes_inflight_remove(Message *msg, int64_t scheduled_time_ns) {
     assert(false && "Message to remove not found in pending messages");
 }
 
+void pdes_inflight_array_free(InflightMessageArray *arr) {
+    if (arr) {
+        g_free(arr->messages);
+        g_free(arr->scheduled_times);
+        g_free(arr);
+    }
+}
+
 InflightMessageArray *pdes_inflight_get_all(void) {
     InflightMessageArray *result = g_new0(InflightMessageArray, 1);
     result->count = pending_count;
-    
+
     if (pending_count == 0) {
         result->messages = NULL;
         result->scheduled_times = NULL;
@@ -77,31 +97,25 @@ InflightMessageArray *pdes_inflight_get_all(void) {
     return result;
 }
 
-void pdes_inflight_array_free(InflightMessageArray *arr) {
-    if (arr) {
-        g_free(arr->messages);
-        g_free(arr->scheduled_times);
-        g_free(arr);
-    }
-}
-
 int pdes_inflight_count(void) {
     return pending_count;
 }
 
-int pdes_inflight_save_json(const char *checkpoint_name) {
-    char *filename = get_json_file_name(checkpoint_name);
+int pdes_inflight_save_json(const char *checkpoint_name, PDESLink *owner) {
+    int link_count = pdes_inflight_count_link(owner);
+    char *filename = get_json_file_name_link(checkpoint_name, owner->link_idx);
     FILE *fp = fopen(filename, "w");
     if (!fp) {
         return -1;
     }
 
     // count first so the loader can verify it parsed every entry (hand-rolled parser).
-    fprintf(fp, "{\n  \"count\": %d,\n  \"inflight_messages\": [\n", pending_count);
+    fprintf(fp, "{\n  \"count\": %d,\n  \"inflight_messages\": [\n", link_count);
 
     ScheduledMessage *entry;
     int i = 0;
     QLIST_FOREACH(entry, &pending_messages, next) {
+        if (entry->owner != owner) continue;
         fprintf(fp, "    {\n");
         fprintf(fp, "      \"scheduled_time_ns\": %" PRId64 ",\n", entry->scheduled_time_ns);
         fprintf(fp, "      \"timestamp_ns\": %" PRIu64 ",\n", entry->msg.ts_ns);
@@ -115,11 +129,11 @@ int pdes_inflight_save_json(const char *checkpoint_name) {
             }
         }
         fprintf(fp, "]\n");
-        fprintf(fp, "    }%s\n", (i < pending_count - 1) ? "," : "");
+        fprintf(fp, "    }%s\n", (i < link_count - 1) ? "," : "");
         i++;
     }
 
-    printf("Saved %d in-flight messages to %s\n", pending_count, filename);
+    printf("Saved %d in-flight messages to %s\n", link_count, filename);
 
     fprintf(fp, "  ]\n}\n");
     fclose(fp);
@@ -213,12 +227,14 @@ static int pdes_inflight_file_count(const char *filename) {
     return count;
 }
 
-int pdes_inflight_restore_and_schedule(const char *checkpoint_name, PDESFinalRecvCallback recv_cb, void *recv_opaque) {
-    char *filename = get_json_file_name(checkpoint_name);
+int pdes_inflight_restore_and_schedule_link(const char *checkpoint_name, PDESLink *owner) {
+    PDESFinalRecvCallback recv_cb = owner->recv_cb;
+    void *recv_opaque = owner->recv_opaque;
+    char *filename = get_json_file_name_link(checkpoint_name, owner->link_idx);
     InflightMessageArray *arr = pdes_inflight_load_json(filename);
     if (!arr) {
         // pdes_drain writes the json only when something was in flight — a missing file means 0.
-        printf("[CKPT-INFLIGHT] %s: no in-flight file (0 restored)\n", checkpoint_name);
+        printf("[CKPT-INFLIGHT] %s: link %d no in-flight file (0 restored)\n", checkpoint_name, owner->link_idx);
         g_free(filename);
         return 0;
     }
@@ -250,6 +266,7 @@ int pdes_inflight_restore_and_schedule(const char *checkpoint_name, PDESFinalRec
         ctx->msg = arr->messages[i];
         ctx->recv_cb = recv_cb;
         ctx->recv_opaque = recv_opaque;
+        ctx->owner = owner;
         int64_t ts = arr->scheduled_times[i];
         // loadvm restores the virtual clock, so saved times should be in the future; clamp (preserving
         // order via +i) and log if one isn't — sanity signal for a clock/translation mismatch.
@@ -264,7 +281,7 @@ int pdes_inflight_restore_and_schedule(const char *checkpoint_name, PDESFinalRec
 
         timer_mod(ctx->one_time_poll_timer, ts);
 
-        pdes_inflight_add(&arr->messages[i], ts);
+        pdes_inflight_add(&arr->messages[i], ts, owner);
     }
 
     int count = arr->count;
@@ -274,9 +291,17 @@ int pdes_inflight_restore_and_schedule(const char *checkpoint_name, PDESFinalRec
     return count;
 }
 
+// Legacy name (== link 0's) — kept so existing callers and on-disk checkpoints stay valid.
 char *get_json_file_name(const char *base_name){
-    // Return  base_name + _in_flight.json
     return g_strdup_printf("%s_in_flight.json", base_name);
+}
+
+char *get_json_file_name_link(const char *base_name, int link_idx){
+    // Link 0 keeps the legacy name so existing checkpoints stay loadable; links 1+ get a suffix.
+    if (link_idx == 0) {
+        return get_json_file_name(base_name);
+    }
+    return g_strdup_printf("%s_in_flight_l%d.json", base_name, link_idx);
 }
 
 
@@ -285,9 +310,8 @@ bool validate_checkpoint(const char **check_point_name){
     char *name = *check_point_name;
 
     // TODO this is a very basic implementation, need to add error handling and make it more robust later
-    PDESEngine *engine = get_singleton_engine();
-    if (engine != NULL) {
-        if (!engine->master){
+    if (pdes_link_count() > 0) {
+        if (!pdes_engine_is_master()){
             // TODO this solution needs to be improved instead of flag through string
             // check name size is at least 5 chars and the first 5 chars are "QPDES"
             if (name != NULL && strlen(name) >= 5 && strncmp(name, "QPDES", 5) == 0) {
@@ -306,11 +330,13 @@ bool validate_checkpoint(const char **check_point_name){
         }else{
             // Master
             if (name != NULL && strcmp(name, "init_warmed") == 0){
-                // Master can initiate, but only once everyone is ready
-                if (engine->init_flag < 1){
+                // Master can initiate, but only once every link's peer is ready
+                if (!pdes_engine_init_peers_ready()){
                     // if neighbours not ready yet (handled by engine when we get the message)
                     printf("Master received checkpoint initiation signal but neighbors not ready yet, waiting for drain signals from neighbors.\n");
-                    engine->master_init = true;
+                    pdes_engine_get()->master_init = true;
+                    // Uniform reporting: announce the master's readiness on its links too.
+                    qatomic_set(&pdes_engine_get()->ckp_init, true);
                     // Once others are ready will puush through
                     return false;
                 }else{
@@ -336,34 +362,34 @@ bool validate_checkpoint(const char **check_point_name){
 
 // TODO make this a field
 void create_checkpoint_bh(bool exit_after){
-    PDESWWT *wwt_engine = get_singleton_wwt_engine();
-    if (!wwt_engine->engine->needs_to_checkpoint){
-        // printf("[CKPT] create_checkpoint_bh fired but needs_to_checkpoint=false, SKIPPING (master=%d round=%lu)\n",
-        //        wwt_engine->engine->master, wwt_engine->current_quantum_round);
+    PDESEngine *engine = pdes_engine_get();
+    if (!engine->needs_to_checkpoint){
+        // printf("[CKPT] create_checkpoint_bh fired but needs_to_checkpoint=false, SKIPPING\n");
         return;
     }
 
-    printf("WWT: Finished waiting for quanta for round %lu, starting checkpoint for this quantum.\n", wwt_engine->current_quantum_round - 1);
-    printf("WWT: Starting checkpoint for quantum %lu with snapshot name %s and format %d.\n", wwt_engine->current_quantum_round - 1, wwt_engine->engine->checkpoint_name, wwt_engine->engine->checkpoint_format);
-    save_snapshot(wwt_engine->engine->checkpoint_name, true, NULL, false, NULL, wwt_engine->engine->checkpoint_format, NULL);
-    printf("WWT: Finished checkpoint for quantum %lu, starting next quantum.\n", wwt_engine->current_quantum_round - 1);
-    wwt_engine->engine->needs_to_checkpoint = false;
-    wwt_engine->engine->notified_neighbors = false;
-    wwt_engine->engine->checkpoint_quantum_round = 0;
-    // delete and remove bh
-    qemu_bh_delete(wwt_engine->engine->boundry_checkpoint_bh);
-    wwt_engine->engine->boundry_checkpoint_bh = NULL;
-    wwt_engine->engine->skip_boundry_check_after_checkpoint = true;
-
-    // Exit-checkpoint is on disk: mark this node done so the master can release everyone. The master
-    // sets its own self_ready (the same "I'm done" the timing path uses); a peer latches CTRL_CKP_DONE
-    // for its next sync. The master holds CTRL_CLEANUP until it has heard every peer's done.
-    if (wwt_engine->engine->fw_exit_after_checkpoint){
-        if (wwt_engine->engine->master)
-            qatomic_set(&wwt_engine->engine->self_ready, true);
-        else
-            qatomic_set(&wwt_engine->engine->pending_ckp_done, true);
+    printf("WWT: Starting checkpoint at round %lu with snapshot name %s and format %d.\n", engine->checkpoint_round, engine->checkpoint_name, engine->checkpoint_format);
+    // ONE save per node — the spec lives on the node, every link is parked at the committed round.
+    save_snapshot(engine->checkpoint_name, true, NULL, false, NULL, engine->checkpoint_format, NULL);
+    printf("WWT: Finished checkpoint at round %lu, starting next quantum.\n", engine->checkpoint_round);
+    bool fw_exit = engine->fw_exit_after_checkpoint;
+    bool is_master = pdes_engine_is_master();
+    bool is_init_warmed = strcmp(engine->checkpoint_name, "init_warmed") == 0;
+    // Consume the spec; each holding link self-clears its own latches on rewake (sync_checkpoint_check).
+    engine->needs_to_checkpoint = false;
+    engine->round_committed = false;
+    // Exit-checkpoint is on disk: mark this MACHINE done so the master can release everyone.
+    // Every machine sets ckp_done — each link then announces CTRL_CKP_DONE on its own next sync
+    // (uniform reporting; a master recipient counts them, a local pair's endpoints included). The
+    // master additionally becomes self_ready (the same "I'm done" the timing path uses) and holds
+    // CTRL_CLEANUP until it has counted a done-report on every link.
+    if (fw_exit){
+        qatomic_set(&engine->ckp_done, true);
+        if (is_master){
+            qatomic_set(&engine->self_ready, true);
+        }
     }
+    pdes_engine_clear_checkpoint_bh();
 
     // TODO make this check more modular (also maybe move verify function to here?)
     // If checkpoint name is init_warmed, the master used to destroy the engine and exit immediately
@@ -371,10 +397,9 @@ void create_checkpoint_bh(bool exit_after){
     // for init_warmed, the master instead joins the CTRL_READY/CTRL_CLEANUP handshake (self_ready was
     // set above) and terminates together with the peers in wwt_sync_check. Keep the old immediate-exit
     // path only when the handshake is NOT in play.
-    if (strcmp(wwt_engine->engine->checkpoint_name, "init_warmed") == 0 && wwt_engine->engine->master
-            && !wwt_engine->engine->fw_exit_after_checkpoint){
+    if (is_init_warmed && is_master && !fw_exit){
         printf("Checkpoint name is init_warmed, destroying engine and stopping simulation.\n");
-        pdes_engine_destroy(wwt_engine->engine);
+        pdes_engine_destroy();
     }
     if (exit_after){
         printf("Exiting after checkpointing because exit flag is set.\n");
