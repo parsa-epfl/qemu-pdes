@@ -7,9 +7,6 @@
 #include <unistd.h>
 #include "qemu/timer.h"
 
-
-PDESCommunicator * singleton_comm = NULL;
-
 typedef struct {
     volatile uint32_t write_idx;
     volatile uint32_t read_idx;
@@ -85,11 +82,6 @@ static int pdes_comm_init_ring(const char *shm_name,
 PDESCommunicator *pdes_comm_create(const char *shm_send_name,
                                    const char *shm_recv_name)
 {
-    if (singleton_comm != NULL) {
-        // Print error and exit
-        fprintf(stderr, "Error: Attempted to create multiple PDESCommunicator instances. Only one instance is allowed.\n");
-        exit(EXIT_FAILURE);
-    }
     PDESCommunicator *comm;
     size_t shm_size = sizeof(ShmRing);
 
@@ -114,7 +106,6 @@ PDESCommunicator *pdes_comm_create(const char *shm_send_name,
         return NULL;
     }
 
-    singleton_comm = comm;
     return comm;
 }
 
@@ -182,6 +173,7 @@ int pdes_data_measure_enabled(void)
     return en;
 }
 
+// TX stack: guest app send() -> guest kernel net stack -> guest NIC driver (virtio-net/e1000: TX ring + doorbell MMIO) -> vmexit -> qemu NIC device model TX -> qemu net core (qemu_send_packet to peer nc) -> pdes_net_receive -> wwt_send | send_sync -> pdes_engine_send -> [HERE pdes_comm_send: SPSC write] -> shm ring (peer's recv ring)
 int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 {
 
@@ -195,19 +187,10 @@ int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 
     ring = comm->ring_send;
     next_write = (ring->write_idx + 1) % RING_SIZE;
-    bool was_full = next_write == ring->read_idx;
-    if(was_full){
-        printf("PDES Comm ring buffer full, cannot send message now, blocking until space is available.\n");
-    }
-    while (next_write == ring->read_idx) {
+    if (next_write == ring->read_idx) {
         // TODO check if we can make this better
         // printf("PDES Comm ring buffer full, cannot send message now.\n");
-        usleep(1);  /* Wait for space to become available */
-        // pdes_engine_poll(get_singleton_engine());
-        // return -EAGAIN;
-    }
-    if(was_full){
-        printf("PDES Comm space available in ring buffer, resuming message send.\n");
+        return -EAGAIN;   /* full — the caller owns the retry policy (pure SPSC transport here) */
     }
 
     // TODO check for race conditions
@@ -227,6 +210,7 @@ int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 }
 
 
+// RX stack: shm ring (peer's send ring) -> [HERE pdes_comm_recv: SPSC read] -> pdes_engine_poll -> process_message -> wwt_recivied_callback -> process_message_at_virtual_time -> pdes_recv_callback -> qemu net core (qemu_send_packet) -> qemu NIC device model RX (DMA into guest ring + IRQ) -> guest NIC driver ISR -> guest kernel net stack -> guest app recv()
 int pdes_comm_recv(PDESCommunicator *comm, Message *msg){
     ShmRing *ring;
     if (!comm || !comm->ring_recv || !msg) {
