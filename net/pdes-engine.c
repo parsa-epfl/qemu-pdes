@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "trace/trace-net.h"
 #include "net/pdes-engine.h"
 #include "net/pdes-communicator.h"
 #include "qemu/main-loop.h"
@@ -113,6 +114,10 @@ void pdes_engine_destroy(void) {
     // N netdevs each call cleanup; the teardown/exit below must run once per process.
     if (pdes_engine.terminated) return;
     pdes_engine.terminated = true;
+    for (int i = 0; i < pdes_link_count(); i++) {
+        PDESLink *link = pdes_link_at(i);
+        trace_pdes_link_stats(i, link->shm_send_name, link->tx_frames, link->tx_bytes, link->rx_frames, link->rx_bytes, get_universal_virtual_time());
+    }
     // Additive, log-only: report cumulative guest data moved over the PDES wire (bytes + #chunks).
     // Gated — only when QFLEX_MEASURE_DATA_MOVEMENT is set (generate-test-communication); off normally.
     if (pdes_data_measure_enabled()) {
@@ -344,6 +349,7 @@ int pdes_drain(const char *snapshot_name, SnapshotFormat format) {
     }
     for (int i = 0; i < pdes_link_count(); i++){
         PDESLink *link = pdes_link_at(i);
+        trace_pdes_link_stats(i, link->shm_send_name, link->tx_frames, link->tx_bytes, link->rx_frames, link->rx_bytes, get_universal_virtual_time());
         int count = pdes_inflight_count_link(link);
         if (count > 0) {
             printf("[CKPT-INFLIGHT] %s: link %d saving %d undelivered messages\n", snapshot_name, i, count);

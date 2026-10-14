@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "trace/trace-net.h"
 #include "net/pdes-communicator.h"
 #include "net/pdes-checkpoint.h"
 #include "net/pdes-engine.h"
@@ -308,6 +309,8 @@ int wwt_send(PDESLink *link, const uint8_t *data, size_t len){
     Message msg = create_message(data, len, MSG_TYPE_NORMAL, scheduled_time);
     // printf("WWT_SEND: raw=%ld universal=%ld scheduled=%ld latency=%ld\n",
     // qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), current_virtual_time, scheduled_time, link->latencyns);
+    link->tx_frames++; link->tx_bytes += len;
+    trace_pdes_link_tx(link->link_idx, len, current_virtual_time);
     return pdes_engine_send(link, &msg);
 }
 
