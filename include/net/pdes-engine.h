@@ -24,6 +24,7 @@ struct PDESLink {
     char *shm_send_name;        // ring identity (one owner per ring, asserted at register)
     char *shm_recv_name;
     int link_idx;               // own position in the engine's link list (set at register)
+    uint64_t tx_frames, tx_bytes, rx_frames, rx_bytes;   // guest frames carried by this link (trace: pdes_link_*)
     int64_t latencyns;          // one-way wire latency of THIS connection
     PDESFinalRecvCallback recv_cb;   // guest-facing delivery (netdev)
     void *recv_opaque;
@@ -126,6 +127,7 @@ int pdes_link_count(void);
 PDESLink *pdes_link_at(int i);
 void pdes_link_register(PDESLink *link);
 void pdes_link_check_unique(const char *shm_send, const char *shm_recv);
+bool pdes_link_has_remote_peer(void);
 
 // Engine-level decisions (process-wide causality/coordination). See definitions for exact gates.
 bool pdes_engine_paused(void);

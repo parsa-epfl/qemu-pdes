@@ -32,6 +32,21 @@ void pdes_link_check_unique(const char *shm_send, const char *shm_recv){
     }
 }
 
+/* Node ids ride the ring names (pdes_<self>_to_<peer>…; a local pair's ids carry an n<nic> suffix). */
+static long ring_node_id(const char *name, const char *key){
+    const char *p = strstr(name, key);
+    assert(p && "PDES ring name must be pdes_<self>_to_<peer>");
+    return strtol(p + strlen(key), NULL, 10);
+}
+
+bool pdes_link_has_remote_peer(void){
+    for (int i = 0; i < pdes_link_count(); i++){
+        const char *send = pdes_link_at(i)->shm_send_name;
+        if (ring_node_id(send, "pdes_") != ring_node_id(send, "_to_")) return true;
+    }
+    return false;
+}
+
 void pdes_link_register(PDESLink *link){
     assert(pdes_engine_get()->links != NULL && "pdes_engine_create must run before links register");
     pdes_link_check_unique(link->shm_send_name, link->shm_recv_name);

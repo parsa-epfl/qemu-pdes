@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "trace/trace-net.h"
 #include "net/pdes-communicator.h"
 #include "net/pdes-engine.h"
 #include "qemu/main-loop.h"
@@ -13,6 +14,8 @@ void process_message_at_virtual_time(MessageReceiveContext *opaque) {
 
     if (msg->len > 0 && msg->type != MSG_TYPE_SYNC && ctx->recv_cb) {
         // Assert the time has arrived
+        ctx->owner->rx_frames++; ctx->owner->rx_bytes += msg->len;
+        trace_pdes_link_rx(ctx->owner->link_idx, msg->len, ctx->timestamp_ns);
         ctx->recv_cb(ctx->recv_opaque, msg->data, msg->len);
     }else{
         // Should not get here

@@ -397,8 +397,9 @@ void create_checkpoint_bh(bool exit_after){
     // for init_warmed, the master instead joins the CTRL_READY/CTRL_CLEANUP handshake (self_ready was
     // set above) and terminates together with the peers in wwt_sync_check. Keep the old immediate-exit
     // path only when the handshake is NOT in play.
-    if (is_init_warmed && is_master && !fw_exit){
-        printf("Checkpoint name is init_warmed, destroying engine and stopping simulation.\n");
+    // No remote peer (every neighbour id is our own): nobody to hand-shake with, exit right after the save.
+    if ((is_init_warmed && is_master && !fw_exit) || (fw_exit && !pdes_link_has_remote_peer())){
+        printf("Checkpoint %s is this machine's last, destroying engine and stopping simulation.\n", engine->checkpoint_name);
         pdes_engine_destroy();
     }
     if (exit_after){
