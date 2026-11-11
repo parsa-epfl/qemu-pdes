@@ -10,6 +10,7 @@
 #include "migration/snapshot.h"
 #include "sysemu/cpu-timers.h"
 #include "hw/core/cpu.h"
+#include "migration/bxdb_checkpoint.h"
 
 #ifdef CONFIG_LIBQFLEX
 #include "middleware/libqflex/libqflex-legacy-api.h"
@@ -142,6 +143,7 @@ void pdes_engine_destroy(void) {
 #ifdef CONFIG_LIBQFLEX
         libqflex_stop("Simulation terminated by flexus.");
 #endif
+        bxdb_ckpt_shutdown();   // last checkpoint is on disk by now; flush the DB before exit
         exit(0);
     }
 }
