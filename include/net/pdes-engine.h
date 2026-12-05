@@ -87,6 +87,7 @@ struct PDESEngine {
     // at engine create, finalized at the first link's setup (later setups assert equality).
     int64_t vt_base;
     bool vt_base_set;
+    int paused_links;           // count of links with paused set; pdes_engine_paused() reads only this
     // Master's own init-warm readiness (its savevm arrived / plugin fired).
     bool master_init;
     // FW (WormCache) exit: the armed checkpoint is the last FW snapshot; after writing it the node

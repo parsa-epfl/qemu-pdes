@@ -51,13 +51,10 @@ bool pdes_engine_is_master(void){
     return pdes_engine.master;
 }
 
-/* Process paused = any link paused. Per-link flags with acquire loads — no shared counter, no
- * lock, no cross-link cacheline contention. */
+/* Process paused = any link paused. One acquire load of the count pdes_pause/pdes_play keep
+ * (single writer, main thread); the per-link flags stay the source of truth for the edges. */
 bool pdes_engine_paused(void){
-    for (int i = 0; i < pdes_link_count(); i++){
-        if (qatomic_load_acquire(&pdes_link_at(i)->paused)) return true;
-    }
-    return false;
+    return qatomic_load_acquire(&pdes_engine.paused_links) != 0;
 }
 
 /* Exit gate. The process terminates when every link's machine reached its end state.
@@ -301,6 +298,7 @@ void pdes_pause(void *opaque){
     if (qatomic_read(&link->paused)) return;
     bool first = !pdes_engine_paused();   // edge over the OTHER links, before publishing ours
     qatomic_store_release(&link->paused, true);
+    qatomic_store_release(&pdes_engine.paused_links, pdes_engine.paused_links + 1);
     if (first){
 #ifdef CONFIG_LIBQFLEX
         if (flexus_api.pause != NULL){
@@ -317,6 +315,7 @@ void pdes_play(void *opaque){
     PDESLink *link = opaque;
     if (!qatomic_read(&link->paused)) return;   // a link that never paused cannot negate another's pause
     qatomic_store_release(&link->paused, false);
+    qatomic_store_release(&pdes_engine.paused_links, pdes_engine.paused_links - 1);
     if (!pdes_engine_paused()){                 // last-link edge: no link paused anymore
 #ifdef CONFIG_LIBQFLEX
         if (flexus_api.resume != NULL){
