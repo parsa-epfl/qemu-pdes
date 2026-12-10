@@ -1,5 +1,6 @@
 #include "qemu/osdep.h"
 #include "net/pdes-checkpoint.h"
+#include "net/pdes-log.h"
 #include "qemu/queue.h"
 #include "qemu/timer.h"
 #include "qemu/atomic.h"
@@ -319,12 +320,12 @@ bool validate_checkpoint(const char **check_point_name){
                 // QPDESinit_warmed goes through here, but one initiated by WormCache goes through the next else if statement
                 // remove "QPDES" from name to keep consistent
                 *check_point_name = name + 5;
-                printf("modified checkpoint name for PDESEngine: %s and continuing with checkpointing.\n", *check_point_name);
+                PDES_VLOG("modified checkpoint name for PDESEngine: %s and continuing with checkpointing.\n", *check_point_name);
                 return true;
             }else{
                 // Not master and not a QPDES-tagged (master-initiated) checkpoint: skip — the master
                 // decides when peers checkpoint, via the CTRL_CKP_REQUEST flag on the sync.
-                printf("Skipping snapshot as not master PDESEngine\n");
+                PDES_VLOG("Skipping snapshot as not master PDESEngine\n");
                 return false;
             }
         }else{
@@ -333,7 +334,7 @@ bool validate_checkpoint(const char **check_point_name){
                 // Master can initiate, but only once every link's peer is ready
                 if (!pdes_engine_init_peers_ready()){
                     // if neighbours not ready yet (handled by engine when we get the message)
-                    printf("Master received checkpoint initiation signal but neighbors not ready yet, waiting for drain signals from neighbors.\n");
+                    PDES_VLOG("Master received checkpoint initiation signal but neighbors not ready yet, waiting for their CTRL_CKP_INIT.\n");
                     pdes_engine_get()->master_init = true;
                     // Uniform reporting: announce the master's readiness on its links too.
                     qatomic_set(&pdes_engine_get()->ckp_init, true);
@@ -341,18 +342,18 @@ bool validate_checkpoint(const char **check_point_name){
                     return false;
                 }else{
                     // Everyone is already ready just go for it
-                    printf("Master received checkpoint initiation signal and neighbors are ready, initiating checkpoint immediately.\n");
+                    PDES_VLOG("Master received checkpoint initiation signal and neighbors are ready, initiating checkpoint immediately.\n");
                     return true;
                 }
             }else{
                 // Any other type of checkpoint can just go through
-                printf("Master received checkpoint initiation signal for non-init checkpoint, initiating checkpoint immediately.\n");
+                PDES_VLOG("Master received checkpoint initiation signal for non-init checkpoint, initiating checkpoint immediately.\n");
                 return true;
             }
         }
     }else{
         // not multi-node, just go through with checkpointing as normal
-        printf("No PDESEngine found, assuming single node and allowing checkpointing to proceed as normal.\n");
+        PDES_VLOG("No PDESEngine found, assuming single node and allowing checkpointing to proceed as normal.\n");
         return true;
     }
 

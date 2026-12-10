@@ -14,23 +14,7 @@
 #include "sysemu/quantum.h"
 #endif
 
-// Extra-verbose PDES logging, gated on VERBOSE_PDES=1|true. Each line is prefixed with HOST wall-clock
-// time (docker/machine, not qemu virtual time). For now only the quantum start/end lines use it.
-// Off-path cost is two int comparisons on a cached static (no function call, no formatting); getenv
-// runs once. Only the quantum-frequency hot path needs to stay cheap, so the flag is inlined here.
-static int pdes_verbose_cached = -1;   // -1 = unknown, 0 = off, 1 = on
-static const char *pdes_host_ts(char *buf, size_t n){
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    struct tm tm; localtime_r(&ts.tv_sec, &tm);
-    size_t off = strftime(buf, n, "%H:%M:%S", &tm);
-    snprintf(buf + off, n - off, ".%03ld", ts.tv_nsec / 1000000);
-    return buf;
-}
-#define PDES_VLOG(fmt, ...) do { \
-    if (pdes_verbose_cached < 0){ const char *_e = getenv("VERBOSE_PDES"); \
-        pdes_verbose_cached = (_e && (!strcmp(_e, "1") || !strcasecmp(_e, "true"))) ? 1 : 0; } \
-    if (pdes_verbose_cached){ char _b[32]; printf("[%s] " fmt, pdes_host_ts(_b, sizeof _b), ##__VA_ARGS__); } \
-} while (0)
+#include "net/pdes-log.h"
 
 // The ONE WWT strategy instance of this process (created at the first netdev registration;
 // later registrations only add links).
@@ -124,7 +108,7 @@ PDESLink *pdes_engine_wwt_create(
     bool phantom
 ){
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    printf("WWT: Creating WWT link at virtual time %lu ns.\n", current_time);
+    PDES_VLOG("WWT: Creating WWT link at virtual time %lu ns.\n", current_time);
     int64_t time_to_setup = current_time;
 
     // Engine + strategy singletons: constructed ONCE (first netdev registration); later netdevs
@@ -149,7 +133,7 @@ PDESLink *pdes_engine_wwt_create(
 
 
     pdes_link_register(link);
-    printf(">>>>>>> NET_INIT_PDES CALLED (link %d) <<<<<<<\n", link->link_idx);
+    PDES_VLOG("WWT: net_init_pdes called (link %d)\n", link->link_idx);
 
     /* Disable icount sleep unconditionally — PDES message delivery uses
      * QEMU_CLOCK_VIRTUAL timers (see wwt_recivied_callback) regardless of
@@ -182,7 +166,7 @@ void setup_wwt(PDESLink *link){
     if (!engine_vt->vt_base_set){
         engine_vt->vt_base = current_time;
         engine_vt->vt_base_set = true;
-        printf("WWT: Setup called, setting first sync virtual time to %lu ns.\n", current_time);
+        PDES_VLOG("WWT: Setup called, setting first sync virtual time to %lu ns.\n", current_time);
     } else {
         assert(engine_vt->vt_base == current_time &&
                "links of one machine set different virtual-time bases");
@@ -202,17 +186,17 @@ void setup_wwt(PDESLink *link){
     // Schedule for first quantum which is based on latencyns
     timer_mod(link->quantum_timer, 0);
 
-    printf("WWT: Setup called at virtual time %lu ns (first sync time was %lu ns).\n", current_time, pdes_engine_get()->vt_base);
+    PDES_VLOG("WWT: Setup called at virtual time %lu ns (first sync time was %lu ns).\n", current_time, pdes_engine_get()->vt_base);
 
-    printf("WWT: Setup called, sent initial sync message.\n");
+    PDES_VLOG("WWT: Setup called, sent initial sync message.\n");
 
 
     // if (pdes_wwt.should_sync){
     //     pdes_pause(link);
     // }
 
-    printf("WWT: All neighbors finished setup.\n");
-    printf("WWT: Setup starting at virtual time %lu ns and universal time off: %lu ns.\n", current_time, get_universal_virtual_time());
+    PDES_VLOG("WWT: All neighbors finished setup.\n");
+    PDES_VLOG("WWT: Setup starting at virtual time %lu ns and universal time off: %lu ns.\n", current_time, get_universal_virtual_time());
     // Kick the receive poll now; the first-sync gate (not a timing delay) is what keeps
     // NORMAL packets from being processed before our base is set, so the old 500ms one-shot
     // deferral is no longer needed.
@@ -433,7 +417,7 @@ void wwt_recivied_callback(void *opaque, Message *msg){
                        translated_time, current_virtual_time_translated, bound);
                 assert(false && "Received message with timestamp more than one quantum in the past while should_sync is enabled");
             }else if (translated_time < current_virtual_time_translated){
-                printf("[DRIFT] WWT Engine received message with timestamp %lu ns while current virtual time is %lu ns, but it's within the skew bound of %ld ns, so accepting it.\n",
+                PDES_VLOG("[DRIFT] WWT Engine received message with timestamp %lu ns while current virtual time is %lu ns, but it's within the skew bound of %ld ns, so accepting it.\n",
                        translated_time, current_virtual_time_translated, bound);
             }
             /* Clamp to current time so the scheduled processing timer can't be
@@ -516,7 +500,7 @@ bool sync_checkpoint_check(PDESLink *link){
         return false;
     }
     if ((link->current_quantum_round < engine->checkpoint_round) && pdes_wwt.should_sync){
-        printf("Checkpoint quantum round %lu is less than current quantum round %lu\n", engine->checkpoint_round, link->current_quantum_round);
+        PDES_VLOG("Checkpoint quantum round %lu is less than current quantum round %lu\n", engine->checkpoint_round, link->current_quantum_round);
         // Just continue until we reach the quantum, so no return and no assert and no reschedule
         return false;
     }else if(wwt_link_at_checkpoint_round(link)){
@@ -531,9 +515,9 @@ bool sync_checkpoint_check(PDESLink *link){
         }
         if (all_holding){
             if (pdes_engine_schedule_checkpoint_bh(false)){
-                printf("===========================scheduled checkpoint for quantum round %lu===========================\n", link->current_quantum_round);
+                PDES_VLOG("WWT: scheduled checkpoint for quantum round %lu\n", link->current_quantum_round);
             }else{
-                printf("===========================already scheduled checkpoint, skipping===========================\n");
+                PDES_VLOG("WWT: checkpoint already scheduled, skipping\n");
             }
         }
         // Reschedule the quantum check so we don't progress until we checkpoint
@@ -605,7 +589,7 @@ static void wwt_sync_check(PDESLink *link){
             int64_t drift = universal_time - expected_time;
             int64_t bound = wwt_drift_bound_ns();
             if (drift != 0) {
-                printf("[DRIFT] round=%lu universal=%ld expected=%ld drift=%ld bound=%ld mode=%s\n",
+                PDES_VLOG("[DRIFT] round=%lu universal=%ld expected=%ld drift=%ld bound=%ld mode=%s\n",
                        link->current_quantum_round, universal_time, expected_time, drift, bound,
                        icount_enabled() ? "sequential" : "parallel");
             }

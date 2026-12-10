@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "trace/trace-net.h"
 #include "net/pdes-engine.h"
+#include "net/pdes-log.h"
 #include "net/pdes-communicator.h"
 #include "qemu/main-loop.h"
 #include "sysemu/runstate.h"
@@ -170,7 +171,7 @@ static uint64_t pdes_engine_commit_round(void){
     bool sent_this_round = false;
     for (int i = 0; i < pdes_link_count(); i++){
         PDESLink *link = pdes_link_at(i);
-        commit_round = link->current_quantum_round;
+        if (link->current_quantum_round > commit_round) commit_round = link->current_quantum_round;
         if (link->finished_quantum) sent_this_round = true;
     }
     return commit_round + (sent_this_round ? 1 : 0);
@@ -206,14 +207,14 @@ void set_checkpoint_values_for_master(const char *snapshot_name){
     // Idempotent: init-ready can be observed by more than one path (a late CTRL_CKP_INIT after the
     // master's own savevm attempt already armed) — arming twice would re-commit the round.
     if (pdes_engine.needs_to_checkpoint) return;
-    printf("Master is already initialized, initiating checkpoint immediately.\n");
+    PDES_VLOG("Master is already initialized, initiating checkpoint immediately.\n");
     pdes_engine_reset_link_latches();
     pdes_engine.needs_to_checkpoint = true;
     pdes_engine.checkpoint_format = SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE;
     snprintf(pdes_engine.checkpoint_name, sizeof(pdes_engine.checkpoint_name), "%s", snapshot_name);
     pdes_engine.checkpoint_round = pdes_engine_commit_round();
     pdes_engine.round_committed = true;
-    printf("Setting checkpoint values for master, snapshot name: %s, format: %d, round: %lu\n",
+    PDES_VLOG("Setting checkpoint values for master, snapshot name: %s, format: %d, round: %lu\n",
            pdes_engine.checkpoint_name, pdes_engine.checkpoint_format, pdes_engine.checkpoint_round);
     // init_warmed is the last coordinated checkpoint of the init phase: flag it final so CTRL_CKP_FINAL
     // rides the request. Every node (master + peers, including a phantom peer) then writes it and joins the
@@ -388,7 +389,7 @@ bool pdes_savevm_defer(const char *name, SnapshotFormat format){
         pdes_engine.checkpoint_round = pdes_engine_commit_round();
         pdes_engine.round_committed = true;
     }
-    printf("Savevm: checkpoint requested with name %s and format %d\n", name ? name : "snapshot", format);
+    PDES_VLOG("Savevm: checkpoint requested with name %s and format %d\n", name ? name : "snapshot", format);
     return true;
 }
 
@@ -431,26 +432,26 @@ void pdes_engine_fw_complete(void){
 
 
 void finish_initiate_checkpoint(void){
-    printf("========================GOT signal for initiate_checkpoint========================\n");
+    PDES_VLOG("initiate_checkpoint signalled\n");
     if (pdes_engine_is_master()){
         pdes_engine.master_init = true;
         // Uniform reporting: the master's readiness rides its links too (a master recipient counts
         // every link's report — so a local pair's endpoints satisfy each other's count).
         qatomic_set(&pdes_engine.ckp_init, true);
         if (pdes_engine_init_peers_ready()){
-            printf("Master received checkpoint initiation message, initiating checkpoint immediately.\n");
+            PDES_VLOG("Master received checkpoint initiation message, initiating checkpoint immediately.\n");
             // Make sure neighbors know they can checkpoint at end of quantum
             // and set flags for our selves as well
             set_checkpoint_values_for_master("init_warmed");
-            printf("Master sent drain start message for checkpoint initiation to neighbors, waiting for neighbors to drain and checkpoint.\n");
+            PDES_VLOG("Master announced the checkpoint request on the next sync, waiting for the neighbors to checkpoint.\n");
         }else{
-            printf("Master received checkpoint initiation message, but init flag is not set, marking master as ready and waiting for next checkpoint initiation message.\n");
+            PDES_VLOG("Master received checkpoint initiation message, but init flag is not set, marking master as ready and waiting for next checkpoint initiation message.\n");
         }
     }else{
         // Machine fact: this machine is ready to checkpoint. Each link announces it
         // on its own next sync (CTRL_CKP_INIT via its ckp_init_sent latch).
         qatomic_set(&pdes_engine.ckp_init, true);
-        printf("Checkpoint init queued on sync for master.\n");
+        PDES_VLOG("Checkpoint init queued on sync for master.\n");
     }
 }
 
