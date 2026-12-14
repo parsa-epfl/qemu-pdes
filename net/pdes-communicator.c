@@ -7,9 +7,6 @@
 #include <unistd.h>
 #include "qemu/timer.h"
 
-
-PDESCommunicator * singleton_comm = NULL;
-
 typedef struct {
     volatile uint32_t write_idx;
     volatile uint32_t read_idx;
@@ -85,11 +82,6 @@ static int pdes_comm_init_ring(const char *shm_name,
 PDESCommunicator *pdes_comm_create(const char *shm_send_name,
                                    const char *shm_recv_name)
 {
-    if (singleton_comm != NULL) {
-        // Print error and exit
-        fprintf(stderr, "Error: Attempted to create multiple PDESCommunicator instances. Only one instance is allowed.\n");
-        exit(EXIT_FAILURE);
-    }
     PDESCommunicator *comm;
     size_t shm_size = sizeof(ShmRing);
 
@@ -114,13 +106,15 @@ PDESCommunicator *pdes_comm_create(const char *shm_send_name,
         return NULL;
     }
 
-    singleton_comm = comm;
     return comm;
 }
 
 
 Message create_message(const uint8_t *data, size_t len, uint8_t type, uint64_t ts_ns)
 {
+    assert(len <= MAX_MSG_SIZE &&
+           "PDES: packet exceeds MAX_MSG_SIZE — bump it in pdes-communicator.h "
+           "or disable TSO/GSO in the guest (ethtool -K <iface> tso off gso off)");
     Message msg = {0};
     msg.ts_ns = ts_ns;
     msg.len   = (uint32_t)len;
@@ -152,6 +146,34 @@ void pdes_comm_destroy(PDESCommunicator *comm)
 }
 
 
+/* Additive, log-only: cumulative NORMAL (guest data) traffic moved over the PDES wire — bytes and
+ * message count (= #chunks). Read once at engine teardown; zero effect on timing/behavior. */
+static uint64_t g_pdes_data_bytes_sent = 0, g_pdes_data_msgs_sent = 0;
+static uint64_t g_pdes_data_bytes_recv = 0, g_pdes_data_msgs_recv = 0;
+
+void pdes_comm_get_data_stats(uint64_t *bytes_sent, uint64_t *msgs_sent,
+                              uint64_t *bytes_recv, uint64_t *msgs_recv)
+{
+    if (bytes_sent) *bytes_sent = g_pdes_data_bytes_sent;
+    if (msgs_sent)  *msgs_sent  = g_pdes_data_msgs_sent;
+    if (bytes_recv) *bytes_recv = g_pdes_data_bytes_recv;
+    if (msgs_recv)  *msgs_recv  = g_pdes_data_msgs_recv;
+}
+
+/* Gate: the data counters only accumulate / report when QFLEX_MEASURE_DATA_MOVEMENT is set in the
+ * environment (the `generate-test-communication` command sets it). Unset in every normal simulation
+ * → the measurement path is inert (one cached getenv + a branch). Checked once. */
+int pdes_data_measure_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) {
+        const char *v = getenv("QFLEX_MEASURE_DATA_MOVEMENT");
+        en = (v && *v) ? 1 : 0;
+    }
+    return en;
+}
+
+// TX stack: guest app send() -> guest kernel net stack -> guest NIC driver (virtio-net/e1000: TX ring + doorbell MMIO) -> vmexit -> qemu NIC device model TX -> qemu net core (qemu_send_packet to peer nc) -> pdes_net_receive -> wwt_send | send_sync -> pdes_engine_send -> [HERE pdes_comm_send: SPSC write] -> shm ring (peer's recv ring)
 int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 {
 
@@ -165,19 +187,10 @@ int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 
     ring = comm->ring_send;
     next_write = (ring->write_idx + 1) % RING_SIZE;
-    bool was_full = next_write == ring->read_idx;
-    if(was_full){
-        printf("PDES Comm ring buffer full, cannot send message now, blocking until space is available.\n");
-    }
-    while (next_write == ring->read_idx) {
+    if (next_write == ring->read_idx) {
         // TODO check if we can make this better
         // printf("PDES Comm ring buffer full, cannot send message now.\n");
-        usleep(1);  /* Wait for space to become available */
-        // pdes_engine_poll(get_singleton_engine());
-        // return -EAGAIN;
-    }
-    if(was_full){
-        printf("PDES Comm space available in ring buffer, resuming message send.\n");
+        return -EAGAIN;   /* full — the caller owns the retry policy (pure SPSC transport here) */
     }
 
     // TODO check for race conditions
@@ -186,6 +199,10 @@ int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 
     qatomic_set_mb(&ring->write_idx, next_write);
 
+    if (pdes_data_measure_enabled() && msg->type == MSG_TYPE_NORMAL) {
+        g_pdes_data_bytes_sent += msg->len; ++g_pdes_data_msgs_sent;
+    }
+
     // if(MSG_TYPE_NORMAL == msg->type){
     //     printf("=========================== PDES Engine: Sent message of length %u and of type %u =========================== \n", msg->len, msg->type);
     // }
@@ -193,6 +210,7 @@ int pdes_comm_send(PDESCommunicator *comm, Message *msg)
 }
 
 
+// RX stack: shm ring (peer's send ring) -> [HERE pdes_comm_recv: SPSC read] -> pdes_engine_poll -> process_message -> wwt_recivied_callback -> process_message_at_virtual_time -> pdes_recv_callback -> qemu net core (qemu_send_packet) -> qemu NIC device model RX (DMA into guest ring + IRQ) -> guest NIC driver ISR -> guest kernel net stack -> guest app recv()
 int pdes_comm_recv(PDESCommunicator *comm, Message *msg){
     ShmRing *ring;
     if (!comm || !comm->ring_recv || !msg) {
@@ -208,6 +226,10 @@ int pdes_comm_recv(PDESCommunicator *comm, Message *msg){
     *msg = ring->messages[ring->read_idx];
 
     qatomic_set_mb(&ring->read_idx, (ring->read_idx + 1) % RING_SIZE);
+
+    if (pdes_data_measure_enabled() && msg->type == MSG_TYPE_NORMAL) {
+        g_pdes_data_bytes_recv += msg->len; ++g_pdes_data_msgs_recv;
+    }
 
     // if(MSG_TYPE_NORMAL == msg->type){
     //     printf("=========================== PDES Engine: Received message of length %u and of type %u =========================== \n", msg->len, msg->type);
