@@ -113,7 +113,6 @@ PDESLink *pdes_engine_wwt_create(
 
     // Engine + strategy singletons: constructed ONCE (first netdev registration); later netdevs
     // just assert their options agree and add a link.
-    // TODO: deliver machine/strategy/engine-level values once via a separate plugin/config channel
     // instead of repeating them per -netdev.
     pdes_engine_create(master, phantom); pdes_wwt_create(sync);
 
@@ -428,7 +427,7 @@ void wwt_recivied_callback(void *opaque, Message *msg){
 
         int64_t raw_processing_time = processing_time + pdes_engine_get()->vt_base;
         ctx->timestamp_ns = raw_processing_time;
-        // calculate time diffrence in seconds (not ns) and print in how many seconds the message will be processed
+        // calculate time difference in seconds (not ns) and print in how many seconds the message will be processed
         // printf("Message will be processed in %.3f seconds at virtual time %lu ns (current virtual time is %lu ns, translated message time is %lu ns).\n", time_diff_sec, processing_time, current_virtual_time_translated, translated_time);
         timer_mod(ctx->one_time_poll_timer, raw_processing_time);
         // Track until delivered: messages sent during a quantum deliver in the NEXT one (ts=send+latency),
@@ -490,7 +489,7 @@ bool sync_checkpoint_check(PDESLink *link){
     if (!engine->round_committed){
         return false;
     }
-    // Master holds only once its announce is out (HEAD gated on notified_neighbors); with sync off
+    // Master holds only once its announce is out; with sync off
     // the any-round shortcut below would otherwise save before CTRL_CKP_REQUEST ever rides a sync.
     if (pdes_engine_is_master() && !link->notified_neighbors){
         return false;
@@ -573,7 +572,7 @@ static void wwt_sync_check(PDESLink *link){
     }
     // Finished waiting, can delete timer
     // get engine
-    // TODO this part of checkpoint is to wwt specific, change later
+    // TODO this part of checkpoint is too WWT-specific, change later
     // TODO Add race condition lock so double checkpoint never happens (reason we double check needs_to_checkpoint)
     bool monitor_virtual_time_drift = pdes_wwt.should_sync && (!link->skip_boundry_check_after_checkpoint);
     link->skip_boundry_check_after_checkpoint = false;
@@ -619,7 +618,7 @@ static void wwt_sync_check(PDESLink *link){
 
     // TODO make these quantum rounds into macros
 
-    // TODO add this for parallel mode:  this seems to be empty time passed with no instruction after quantum. the boundry is still kept, due to how timers are set but this needs to be addressed
+    // TODO add this for parallel mode:  this seems to be empty time passed with no instruction after quantum. the boundary is still kept, due to how timers are set but this needs to be addressed
 
 
     // Compute the next time for quantum
@@ -655,7 +654,7 @@ void quanta_sync(PDESLink *link){
     time_test = current_time;
     // Pause any progress before we decide if we need to send in sync and other communications
 
-    // TODO DOCUMENT THIS MORE: for any operation between nodes that can have potential race conditions, it should be done after pause (to prevent race in node) but before send synnc (to prevent race in the other node)
+    // TODO document: for any operation between nodes that can have potential race conditions, it should be done after pause (to prevent race in node) but before send sync (to prevent race in the other node)
     // TODO add a lock to engine and everything that needs it. notify neighbor is a good example
 
 
@@ -674,7 +673,7 @@ void quanta_sync(PDESLink *link){
     // Create a timer to check sync status without blocking
     assert(link->sync_check_timer == NULL && "Sync check timer should be NULL before creating");
     link->sync_check_timer = timer_new_ns(QEMU_CLOCK_REALTIME, (QEMUTimerCB *)wwt_sync_check, link);
-    // Schedule first check immidiately and then reschedule inside the callback until sync is done
+    // Schedule first check immediately and then reschedule inside the callback until sync is done
     timer_mod(link->sync_check_timer, qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + 1);
 
 

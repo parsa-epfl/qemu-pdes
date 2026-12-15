@@ -338,7 +338,7 @@ bool validate_checkpoint(const char **check_point_name){
                     pdes_engine_get()->master_init = true;
                     // Uniform reporting: announce the master's readiness on its links too.
                     qatomic_set(&pdes_engine_get()->ckp_init, true);
-                    // Once others are ready will puush through
+                    // Once others are ready will push through
                     return false;
                 }else{
                     // Everyone is already ready just go for it

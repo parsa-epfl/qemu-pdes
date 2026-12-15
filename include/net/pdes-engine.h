@@ -56,7 +56,7 @@ struct PDESLink {
     bool finished_quantum;
     bool notified_neighbors;    // announce latch: this link's sync carried CTRL_CKP_REQUEST
     bool ckpt_holding;          // parked at the committed checkpoint round; self-clears on rewake
-    // Special bool: if we checkpointed: since it can move time by qemu for all nodes: don't do boundry check : TODO clean this check up later
+    // Special bool: if we checkpointed: since it can move time by qemu for all nodes: don't do boundary check : TODO clean this check up later
     bool skip_boundry_check_after_checkpoint;
 };
 
@@ -149,13 +149,12 @@ int pdes_drain(const char *snapshot_name, SnapshotFormat format);
 
 
 
-// WWT specific: TODO move to its own headr file later
+// WWT specific: TODO move to its own header file later
 // The strategy: ONE instance per process, created at the FIRST netdev registration only (later
 // registrations just add links). Holds strategy-level facts, never per-link state.
 struct PDESWWT{
     bool initialized;
     // Strategy-level: checked in from the first netdev's sync= option; later netdevs must match.
-    // TODO: deliver machine/strategy/engine-level values once via a separate plugin/config channel
     // instead of repeating them per -netdev.
     bool should_sync;
 };

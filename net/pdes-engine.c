@@ -29,8 +29,6 @@ PDESEngine *pdes_engine_create(bool master, bool phantom){
     if (pdes_engine.links == NULL){
         pdes_engine.links = g_ptr_array_new();
         // Machine-level flags check in from the FIRST netdev's options.
-        // TODO: deliver machine/strategy/engine-level values once via a separate plugin/config
-        // channel instead of repeating them per -netdev.
         pdes_engine.master = master;
         pdes_engine.phantom = phantom;
         pdes_engine.vt_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);   // soft seed; finalized at first setup_wwt
@@ -149,7 +147,6 @@ void pdes_engine_destroy(void) {
 
 // TX stack: guest app send() -> guest kernel net stack -> guest NIC driver (virtio-net/e1000: TX ring + doorbell MMIO) -> vmexit -> qemu NIC device model TX -> qemu net core (qemu_send_packet to peer nc) -> pdes_net_receive -> wwt_send | send_sync (barrier) -> [HERE pdes_engine_send: enqueue + full-ring retry] -> pdes_comm_send -> shm ring
 int pdes_engine_send(PDESLink *link, Message *msg) {
-    /* TODO: Add your PDES decision logic here */
     int ret;
     while ((ret = pdes_comm_send(link->comm, msg)) == -EAGAIN) {
         // Full ring: its reader may be a link of this very process, whose poll timer shares our
@@ -181,7 +178,7 @@ static uint64_t pdes_engine_commit_round(void){
 // parameter (NOT hardcoded to init_warmed) so this is the general "master tells peers to checkpoint"
 // entry point — send_sync then rides CTRL_CKP_REQUEST + this name on the committed round's barrier
 // and each peer adopts it and checkpoints at the agreed round.
-// Arm-time reset of every link's announce/hold latches (HEAD reset notified_neighbors at arm): a
+// Arm-time reset of every link's announce/hold latches: a
 // re-arm landing between save_snapshot's return and the rewake would otherwise never announce.
 static void pdes_engine_reset_link_latches(void){
     for (int i = 0; i < pdes_link_count(); i++){
