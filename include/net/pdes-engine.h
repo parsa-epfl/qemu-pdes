@@ -114,8 +114,6 @@ void pdes_engine_destroy(void);
 int pdes_engine_send(PDESLink *link, Message *msg);
 void pdes_engine_poll(void *opaque);
 
-// TODO this needs to move to a proper library and its own thread
-void schedule_poll(void *opaque);
 
 
 void pdes_pause(void *opaque);

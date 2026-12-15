@@ -365,7 +365,6 @@ bool validate_checkpoint(const char **check_point_name){
 void create_checkpoint_bh(bool exit_after){
     PDESEngine *engine = pdes_engine_get();
     if (!engine->needs_to_checkpoint){
-        // printf("[CKPT] create_checkpoint_bh fired but needs_to_checkpoint=false, SKIPPING\n");
         return;
     }
 

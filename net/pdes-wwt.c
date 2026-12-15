@@ -154,11 +154,8 @@ void setup_wwt(PDESLink *link){
     // Send initial sync message
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    // assert setup happened at the right time
-    // assert(current_time == pdes_engine_get()->vt_base && "WWT setup called at the wrong time");
-    // TODO above assertion fails due to how time is managed in qemu , and since other messages are sent out
-    // The blow hack is used, so fake first time then a correction to the time here
-    // TODO see if this can be fixed later
+    // vt_base is not final when the link is set up (QEMU has already advanced the clock and other
+    // messages are out), so the first sync uses a provisional time that is corrected below.
 
     // Finalize the MACHINE's time frame at the first link's setup; every other link's setup fires
     // in the same batch and must agree (we only ever use our own virtual time).
@@ -366,7 +363,6 @@ void wwt_recivied_callback(void *opaque, Message *msg){
                 engine->needs_to_checkpoint = true;
                 engine->checkpoint_round = msg_round;
                 engine->round_committed = true;
-                // printf("[CKPT] adopted checkpoint via sync flag: round=%lu name=%s\n", msg_round, engine->checkpoint_name);
                 if (ctrl & CTRL_CKP_FINAL){
                     engine->fw_exit_after_checkpoint = true;   // exit after this (final FW/init) checkpoint lands
                     PDES_VLOG("WWT: adopted CTRL_CKP_FINAL; will exit after checkpoint round %lu.\n", msg_round);
@@ -657,25 +653,6 @@ void quanta_sync(PDESLink *link){
     // same using is_waiting_for_quanta as setup, as its the same logic
     int64_t current_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     time_test = current_time;
-    // if (link->current_quantum_round > 1){
-    //     int64_t expected_time = (link->current_quantum_round ) * link->quantum_ns;
-    //     int64_t universal_time = get_universal_virtual_time();
-
-
-    //     if (link->current_quantum_round==1){
-    //         // There might be a time difference due to the internal qemu clock skipping a constant amount
-    //         int64_t time_diff = universal_time - expected_time;
-    //         printf("WWT: Time difference between universal time and expected time for quantum %lu is %ld ns.\n", link->current_quantum_round, time_diff);
-    //         // add this to the variable we have for bias : vt_base
-    //         // TODO revisit this logic and verify it
-    //         pdes_engine_get()->vt_base -= time_diff;
-    //     }else if(pdes_wwt.should_sync){
-    //         if (expected_time != universal_time) {
-    //             printf("Current time %lu is not the same as expected time %lu at round %lu, this should not happen\n", universal_time, expected_time, link->current_quantum_round);
-    //         }
-    //         assert (universal_time == expected_time && "Current time should be greater than or equal to expected time at the start of quanta_sync, if this assertion fails it means that the host time poll of the underlying engine is causing issues with the timing of the quanta sync, needs to be fixed for better sync performance");
-    //     }
-    // }
     // Pause any progress before we decide if we need to send in sync and other communications
 
     // TODO DOCUMENT THIS MORE: for any operation between nodes that can have potential race conditions, it should be done after pause (to prevent race in node) but before send synnc (to prevent race in the other node)

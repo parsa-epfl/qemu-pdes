@@ -177,19 +177,6 @@ static uint64_t pdes_engine_commit_round(void){
     return commit_round + (sent_this_round ? 1 : 0);
 }
 
-void initiate_checkpoint_master(void *context){
-    printf("Master initiating checkpoint after receiving initiation message from neighbor...\n");
-    if (!pdes_engine_is_master()){
-        assert(false && "Only master should receive checkpoint initiation callback");
-    }
-    printf("Master initiating systemic snapshot save for checkpoint initiation...\n");
-    save_snapshot("init_warmed",
-                true, NULL, false, NULL, SNAPSHOT_FORMAT_EXTERNAL_INCREMENTAL_BASE, NULL);
-    qemu_bh_delete(pdes_engine.checkpoint_bh);
-    printf("Master completed systemic snapshot save for checkpoint initiation.\n");
-
-    return;
-}
 // Master-side: stage a master-initiated checkpoint of the given name for ALL peers. The name is a
 // parameter (NOT hardcoded to init_warmed) so this is the general "master tells peers to checkpoint"
 // entry point — send_sync then rides CTRL_CKP_REQUEST + this name on the committed round's barrier
@@ -278,15 +265,6 @@ void pdes_engine_poll(void *opaque) {
             process_message(link, &msg);
         }
     }
-    // TODO add a flag so that when calling this manually we don't reschedule again and again
-    // schedule_poll(link);
-}
-
-void schedule_poll(void *opaque){
-    // getting rid of poll here
-    printf("!!!!!!!!!!! should not be called TODO be removed !!!!!!!!!!!\n");
-    PDESLink *link = opaque;
-    timer_mod(link->msg_rec_poll_timer, qemu_clock_get_ns(QEMU_CLOCK_HOST)+5000000);
 }
 
 /* Flag-only cooperative pause of ONE link, engine-level edge decision by checking all links: never
