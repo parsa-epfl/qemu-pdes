@@ -235,7 +235,7 @@ int pdes_inflight_restore_and_schedule_link(const char *checkpoint_name, PDESLin
     InflightMessageArray *arr = pdes_inflight_load_json(filename);
     if (!arr) {
         // pdes_drain writes the json only when something was in flight — a missing file means 0.
-        printf("[CKPT-INFLIGHT] %s: link %d no in-flight file (0 restored)\n", checkpoint_name, owner->link_idx);
+        PDES_VLOG("[CKPT-INFLIGHT] %s: link %d no in-flight file (0 restored)\n", checkpoint_name, owner->link_idx);
         g_free(filename);
         return 0;
     }

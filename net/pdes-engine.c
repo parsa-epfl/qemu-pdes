@@ -338,7 +338,7 @@ int pdes_drain(const char *snapshot_name, SnapshotFormat format) {
         char *stale = get_json_file_name_link(snapshot_name, i);
         unlink(stale);
         g_free(stale);
-        printf("[CKPT-INFLIGHT] %s: link %d none in flight\n", snapshot_name, i);
+        PDES_VLOG("[CKPT-INFLIGHT] %s: link %d none in flight\n", snapshot_name, i);
     }
     return 0;
 }
